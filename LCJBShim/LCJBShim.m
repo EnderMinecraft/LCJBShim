@@ -15,6 +15,10 @@
 + (bool)isSharedApp;
 @end
 
+typedef id (*CFPrefsInitIMP)(id, SEL, CFStringRef, CFStringRef, bool, CFStringRef, id);
+static CFPrefsInitIMP gAppleCFPrefsInitIMP = NULL;
+static SEL gCFPrefsOrigSel = NULL;
+
 static NSString *gTweaksRootPath = nil;
 static NSString *gRootFSPath = nil;
 static NSString *gSharedContainerPath = nil;
@@ -29,18 +33,16 @@ static NSString *LCResolveVirtualPath(NSString *path) {
         return path;
     }
 
-    // Tránh đệ quy nếu path đã nằm trong gTweaksRootPath hoặc gGuestAppHomePath
     if ([path hasPrefix:gTweaksRootPath] || (gGuestAppHomePath && [path hasPrefix:gGuestAppHomePath])) {
         return path;
     }
 
-    // Chuẩn hóa bỏ prefix /var/jb (tweak rootless)
     NSString *normalized = path;
     BOOL wasRootless = NO;
     if ([normalized isEqualToString:@"/var/jb"]) {
         return gRootFSPath;
     } else if ([normalized hasPrefix:@"/var/jb/"]) {
-        normalized = [normalized substringFromIndex:7]; // giữ lại dấu '/' đầu
+        normalized = [normalized substringFromIndex:7];
         wasRootless = YES;
     }
 
@@ -76,7 +78,6 @@ static NSString *LCResolveVirtualPath(NSString *path) {
         }
     }
 
-    // Nếu là rootless path tới /usr/lib hoặc /Library/Frameworks có sẵn trong RootFS
     if (wasRootless) {
         NSString *candidate = [gRootFSPath stringByAppendingString:normalized];
         if (access(candidate.UTF8String, F_OK) == 0) {
@@ -205,10 +206,13 @@ static BOOL LCIsAppleDomain(NSString *domain) {
       containingPreferences:(id)arg5 {
     NSString *nsDomain = (__bridge NSString *)domain;
     if (nsDomain && !LCIsAppleDomain(nsDomain)) {
-        // Nếu domain khác app đang chạy (tức là domain của tweak), trỏ về SharedContainer
+        // Nếu domain khác app đang chạy (tức là domain của tweak), gọi thẳng IMP gốc của Apple với gSharedContainerPath
         if (!gGuestAppBundleId || ![nsDomain isEqualToString:gGuestAppBundleId]) {
             if (user == kCFPreferencesAnyUser) {
                 user = kCFPreferencesCurrentUser;
+            }
+            if (gAppleCFPrefsInitIMP) {
+                return gAppleCFPrefsInitIMP(self, gCFPrefsOrigSel, domain, user, host, (__bridge CFStringRef)gSharedContainerPath, arg5);
             }
             return [self lcjb_initWithDomain:domain
                                         user:user
@@ -347,7 +351,6 @@ static BOOL LCIsAppleDomain(NSString *domain) {
     });
 }
 
-// Fix crash trên iOS 18/26+: "Cannot display a nested UINavigationController with zero viewControllers: <TSPrefsRootController>"
 - (BOOL)lcjb_splitViewController:(UISplitViewController *)splitViewController
  collapseSecondaryViewController:(UIViewController *)secondaryViewController
        ontoPrimaryViewController:(UIViewController *)primaryViewController {
@@ -389,7 +392,6 @@ static void LCJBShimInit(void) {
             gGuestAppBundleId = NSBundle.mainBundle.bundleIdentifier;
         }
 
-        // Xác định thư mục Tweaks (hỗ trợ cả Private và Shared App Group)
         const char *lcHomeC = getenv("LC_HOME_PATH");
         NSString *privateTweaks = lcHomeC ? [[NSString stringWithUTF8String:lcHomeC] stringByAppendingPathComponent:@"Documents/Tweaks"] : nil;
         NSString *sharedTweaks = nil;
@@ -415,7 +417,6 @@ static void LCJBShimInit(void) {
         gSharedContainerPath = [gTweaksRootPath stringByAppendingPathComponent:@"SharedContainer"];
         gSharedPrefsPath = [gSharedContainerPath stringByAppendingPathComponent:@"Library/Preferences"];
 
-        // Khởi tạo sẵn cây thư mục ảo
         NSArray<NSString *> *dirs = @[
             [gRootFSPath stringByAppendingPathComponent:@"Library/Application Support"],
             [gRootFSPath stringByAppendingPathComponent:@"Library/PreferenceLoader/Preferences"],
@@ -428,14 +429,20 @@ static void LCJBShimInit(void) {
             }
         }
 
-        // 1. Hook CFPrefsPlistSource (chạy sau NUDGuestHooksInit của LiveContainer)
+        // 1. Hook CFPrefsPlistSource & giữ lại IMP gốc của Apple từ hook_initWithDomain của LiveContainer
         Class cfPrefsClass = NSClassFromString(@"CFPrefsPlistSource");
         if (cfPrefsClass) {
-            SEL origInit = NSSelectorFromString(@"initWithDomain:user:byHost:containerPath:containingPreferences:");
+            gCFPrefsOrigSel = NSSelectorFromString(@"initWithDomain:user:byHost:containerPath:containingPreferences:");
+            SEL lcHookSel = NSSelectorFromString(@"hook_initWithDomain:user:byHost:containerPath:containingPreferences:");
+            Method lcHookMethod = class_getInstanceMethod(cfPrefsClass, lcHookSel);
+            if (lcHookMethod) {
+                gAppleCFPrefsInitIMP = (CFPrefsInitIMP)method_getImplementation(lcHookMethod);
+            }
+
             SEL swizInit = @selector(lcjb_initWithDomain:user:byHost:containerPath:containingPreferences:);
             Method m = class_getInstanceMethod(NSObject.class, swizInit);
             class_addMethod(cfPrefsClass, swizInit, method_getImplementation(m), method_getTypeEncoding(m));
-            LCSwizzleInstanceMethod(cfPrefsClass, origInit, swizInit);
+            LCSwizzleInstanceMethod(cfPrefsClass, gCFPrefsOrigSel, swizInit);
         }
 
         // 2. Hook Foundation & UIKit
@@ -490,7 +497,7 @@ static void LCJBShimInit(void) {
             LCSwizzleInstanceMethod(tsPrefsRoot, origSetVC, swizSetVC);
         }
 
-        // 4. Rebind C/POSIX symbols qua fishhook (không cần JIT)
+        // 4. Rebind C/POSIX symbols qua fishhook
         struct rebinding rebindings[] = {
             {"open", (void *)hook_open, (void **)&orig_open},
             {"fopen", (void *)hook_fopen, (void **)&orig_fopen},

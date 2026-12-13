@@ -292,7 +292,7 @@ static BOOL LCIsAppleDomain(NSString *domain) {
 
 @end
 
-#pragma mark - TweakSettings Utility Action Hook
+#pragma mark - TweakSettings Utility & iOS 18+ SplitView Fix
 
 @implementation NSObject (LCTweakSettingsHook)
 
@@ -317,6 +317,29 @@ static BOOL LCIsAppleDomain(NSString *domain) {
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
         [topVC presentViewController:alert animated:YES completion:nil];
     });
+}
+
+// Fix crash trên iOS 18/26+: "Cannot display a nested UINavigationController with zero viewControllers: <TSPrefsRootController>"
+- (BOOL)lcjb_splitViewController:(UISplitViewController *)splitViewController
+ collapseSecondaryViewController:(UIViewController *)secondaryViewController
+       ontoPrimaryViewController:(UIViewController *)primaryViewController {
+    BOOL origResult = [self lcjb_splitViewController:splitViewController
+                     collapseSecondaryViewController:secondaryViewController
+                           ontoPrimaryViewController:primaryViewController];
+    if ([secondaryViewController isKindOfClass:UINavigationController.class]) {
+        UINavigationController *secNav = (UINavigationController *)secondaryViewController;
+        if (secNav.viewControllers.count == 0) {
+            return YES;
+        }
+    }
+    return origResult;
+}
+
+- (void)lcjb_setViewControllers:(NSArray<UIViewController *> *)viewControllers animated:(BOOL)animated {
+    if (viewControllers.count == 0) {
+        return;
+    }
+    [self lcjb_setViewControllers:viewControllers animated:animated];
 }
 
 @end
@@ -403,7 +426,7 @@ static void LCJBShimInit(void) {
         LCSwizzleClassMethod(NSData.class, @selector(dataWithContentsOfFile:), @selector(lcjb_dataWithContentsOfFile:));
         LCSwizzleClassMethod(UIImage.class, @selector(imageWithContentsOfFile:), @selector(lcjb_imageWithContentsOfFile:));
 
-        // 3. Hook nút Respring/UICache nếu đang chạy TweakSettings
+        // 3. Hooks riêng cho TweakSettings
         Class tsDelegate = NSClassFromString(@"TSAppDelegate");
         if (tsDelegate) {
             SEL origAction = NSSelectorFromString(@"handleActionForType:");
@@ -411,6 +434,24 @@ static void LCJBShimInit(void) {
             Method m = class_getInstanceMethod(NSObject.class, swizAction);
             class_addMethod(tsDelegate, swizAction, method_getImplementation(m), method_getTypeEncoding(m));
             LCSwizzleInstanceMethod(tsDelegate, origAction, swizAction);
+        }
+
+        Class tsNavMgr = NSClassFromString(@"TSRootNavigationManager");
+        if (tsNavMgr) {
+            SEL origCollapse = @selector(splitViewController:collapseSecondaryViewController:ontoPrimaryViewController:);
+            SEL swizCollapse = @selector(lcjb_splitViewController:collapseSecondaryViewController:ontoPrimaryViewController:);
+            Method m = class_getInstanceMethod(NSObject.class, swizCollapse);
+            class_addMethod(tsNavMgr, swizCollapse, method_getImplementation(m), method_getTypeEncoding(m));
+            LCSwizzleInstanceMethod(tsNavMgr, origCollapse, swizCollapse);
+        }
+
+        Class tsPrefsRoot = NSClassFromString(@"TSPrefsRootController");
+        if (tsPrefsRoot) {
+            SEL origSetVC = @selector(setViewControllers:animated:);
+            SEL swizSetVC = @selector(lcjb_setViewControllers:animated:);
+            Method m = class_getInstanceMethod(NSObject.class, swizSetVC);
+            class_addMethod(tsPrefsRoot, swizSetVC, method_getImplementation(m), method_getTypeEncoding(m));
+            LCSwizzleInstanceMethod(tsPrefsRoot, origSetVC, swizSetVC);
         }
 
         // 4. Rebind C/POSIX symbols qua fishhook (không cần JIT)

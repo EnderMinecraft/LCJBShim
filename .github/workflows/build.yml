@@ -18,7 +18,7 @@ jobs:
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
           xcodebuild -version
 
-      - name: Build LCJBShim.dylib & DemoTweak
+      - name: Build LCJBShim.dylib, DemoTweak & libSandy stub
         run: |
           make all
           ls -la build/Tweaks
@@ -57,3 +57,4 @@ jobs:
             build/LCJBShim-Tweaks-Package.zip
             build/Tweaks/LCJBShim.dylib
             build/Tweaks/DemoTweak.dylib
+            build/Tweaks/libSandy.dylib

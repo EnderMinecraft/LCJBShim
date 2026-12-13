@@ -46,7 +46,7 @@ static NSString *LCResolveVirtualPath(NSString *path) {
         wasRootless = YES;
     }
 
-    // 1. Dữ liệu Preferences hardcode (/var/mobile/Library/Preferences/...) -> SharedPrefs
+
     if ([normalized hasPrefix:@"/var/mobile/Library/Preferences/"]) {
         NSString *rel = [normalized substringFromIndex:@"/var/mobile/Library/Preferences/".length];
         return [gSharedPrefsPath stringByAppendingPathComponent:rel];
@@ -55,7 +55,6 @@ static NSString *LCResolveVirtualPath(NSString *path) {
         return gSharedPrefsPath;
     }
 
-    // 2. Dữ liệu runtime (/var/mobile/Library/Application Support/...) -> Container riêng của Guest App
     if ([normalized hasPrefix:@"/var/mobile/Library/Application Support/"]) {
         if (gGuestAppHomePath) {
             NSString *rel = [normalized substringFromIndex:@"/var/mobile/Library/Application Support/".length];
@@ -63,7 +62,7 @@ static NSString *LCResolveVirtualPath(NSString *path) {
         }
     }
 
-    // 3. Tài nguyên tĩnh & PreferenceLoader / PreferenceBundles -> RootFS ảo dùng chung
+
     NSArray<NSString *> *virtualPrefixes = @[
         @"/Library/Application Support",
         @"/Library/PreferenceLoader",
@@ -206,7 +205,7 @@ static BOOL LCIsAppleDomain(NSString *domain) {
       containingPreferences:(id)arg5 {
     NSString *nsDomain = (__bridge NSString *)domain;
     if (nsDomain && !LCIsAppleDomain(nsDomain)) {
-        // Nếu domain khác app đang chạy (tức là domain của tweak), gọi thẳng IMP gốc của Apple với gSharedContainerPath
+
         if (!gGuestAppBundleId || ![nsDomain isEqualToString:gGuestAppBundleId]) {
             if (user == kCFPreferencesAnyUser) {
                 user = kCFPreferencesCurrentUser;
@@ -344,7 +343,7 @@ static BOOL LCIsAppleDomain(NSString *domain) {
 
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:@"LiveContainer"
-                             message:[NSString stringWithFormat:@"Hành động '%@' không khả dụng trong sandbox. Vui lòng đóng và mở lại app đích trong LiveContainer để áp dụng cài đặt.", actionType]
+                             message:[NSString stringWithFormat:@"'%@' is unavailable in sandbox environment. Please restart the targeted app to apply changes", actionType]
                       preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
         [topVC presentViewController:alert animated:YES completion:nil];
@@ -429,7 +428,7 @@ static void LCJBShimInit(void) {
             }
         }
 
-        // 1. Hook CFPrefsPlistSource & giữ lại IMP gốc của Apple từ hook_initWithDomain của LiveContainer
+
         Class cfPrefsClass = NSClassFromString(@"CFPrefsPlistSource");
         if (cfPrefsClass) {
             gCFPrefsOrigSel = NSSelectorFromString(@"initWithDomain:user:byHost:containerPath:containingPreferences:");
@@ -445,7 +444,7 @@ static void LCJBShimInit(void) {
             LCSwizzleInstanceMethod(cfPrefsClass, gCFPrefsOrigSel, swizInit);
         }
 
-        // 2. Hook Foundation & UIKit
+
         LCSwizzleClassMethod(NSBundle.class, @selector(bundleWithPath:), @selector(lcjb_bundleWithPath:));
         LCSwizzleClassMethod(NSBundle.class, @selector(bundleWithURL:), @selector(lcjb_bundleWithURL:));
         LCSwizzleInstanceMethod(NSBundle.class, @selector(initWithPath:), @selector(lcjb_initWithPath:));
@@ -469,7 +468,7 @@ static void LCJBShimInit(void) {
 
         LCSwizzleClassMethod(UIImage.class, @selector(imageWithContentsOfFile:), @selector(lcjb_imageWithContentsOfFile:));
 
-        // 3. Hooks riêng cho TweakSettings
+
         Class tsDelegate = NSClassFromString(@"TSAppDelegate");
         if (tsDelegate) {
             SEL origAction = NSSelectorFromString(@"handleActionForType:");
@@ -497,7 +496,7 @@ static void LCJBShimInit(void) {
             LCSwizzleInstanceMethod(tsPrefsRoot, origSetVC, swizSetVC);
         }
 
-        // 4. Rebind C/POSIX symbols qua fishhook
+
         struct rebinding rebindings[] = {
             {"open", (void *)hook_open, (void **)&orig_open},
             {"fopen", (void *)hook_fopen, (void **)&orig_fopen},

@@ -1,0 +1,430 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#import <dlfcn.h>
+#import <dirent.h>
+#import <fcntl.h>
+#import <stdarg.h>
+#import <sys/stat.h>
+#import <unistd.h>
+#import "fishhook.h"
+
+@interface NSUserDefaults (LiveContainerPrivate)
++ (NSString *)lcAppGroupPath;
++ (NSString *)lcGuestAppId;
++ (bool)isSharedApp;
+@end
+
+static NSString *gTweaksRootPath = nil;
+static NSString *gRootFSPath = nil;
+static NSString *gSharedContainerPath = nil;
+static NSString *gSharedPrefsPath = nil;
+static NSString *gGuestAppHomePath = nil;
+static NSString *gGuestAppBundleId = nil;
+
+#pragma mark - Path Redirection
+
+static NSString *LCResolveVirtualPath(NSString *path) {
+    if (!path || path.length == 0 || !gRootFSPath) {
+        return path;
+    }
+
+    // Tránh đệ quy nếu path đã nằm trong gTweaksRootPath hoặc gGuestAppHomePath
+    if ([path hasPrefix:gTweaksRootPath] || (gGuestAppHomePath && [path hasPrefix:gGuestAppHomePath])) {
+        return path;
+    }
+
+    // Chuẩn hóa bỏ prefix /var/jb (tweak rootless)
+    NSString *normalized = path;
+    BOOL wasRootless = NO;
+    if ([normalized isEqualToString:@"/var/jb"]) {
+        return gRootFSPath;
+    } else if ([normalized hasPrefix:@"/var/jb/"]) {
+        normalized = [normalized substringFromIndex:7]; // giữ lại dấu '/' đầu
+        wasRootless = YES;
+    }
+
+    // 1. Dữ liệu Preferences hardcode (/var/mobile/Library/Preferences/...) -> SharedPrefs
+    if ([normalized hasPrefix:@"/var/mobile/Library/Preferences/"]) {
+        NSString *rel = [normalized substringFromIndex:@"/var/mobile/Library/Preferences/".length];
+        return [gSharedPrefsPath stringByAppendingPathComponent:rel];
+    }
+    if ([normalized isEqualToString:@"/var/mobile/Library/Preferences"]) {
+        return gSharedPrefsPath;
+    }
+
+    // 2. Dữ liệu runtime (/var/mobile/Library/Application Support/...) -> Container riêng của Guest App
+    if ([normalized hasPrefix:@"/var/mobile/Library/Application Support/"]) {
+        if (gGuestAppHomePath) {
+            NSString *rel = [normalized substringFromIndex:@"/var/mobile/Library/Application Support/".length];
+            return [[gGuestAppHomePath stringByAppendingPathComponent:@"Library/Application Support"] stringByAppendingPathComponent:rel];
+        }
+    }
+
+    // 3. Tài nguyên tĩnh & PreferenceLoader / PreferenceBundles -> RootFS ảo dùng chung
+    NSArray<NSString *> *virtualPrefixes = @[
+        @"/Library/Application Support",
+        @"/Library/PreferenceLoader",
+        @"/Library/PreferenceBundles",
+        @"/Library/Themes",
+        @"/Library/MobileSubstrate"
+    ];
+
+    for (NSString *prefix in virtualPrefixes) {
+        if ([normalized isEqualToString:prefix] || [normalized hasPrefix:[prefix stringByAppendingString:@"/"]]) {
+            return [gRootFSPath stringByAppendingString:normalized];
+        }
+    }
+
+    // Nếu là rootless path tới /usr/lib hoặc /Library/Frameworks có sẵn trong RootFS
+    if (wasRootless) {
+        NSString *candidate = [gRootFSPath stringByAppendingString:normalized];
+        if (access(candidate.UTF8String, F_OK) == 0) {
+            return candidate;
+        }
+    }
+
+    return path;
+}
+
+static const char *LCResolveVirtualCPath(const char *path, char *buffer, size_t bufsize) {
+    if (!path || path[0] != '/') return path;
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:path];
+        if (!nsPath) return path;
+        NSString *resolved = LCResolveVirtualPath(nsPath);
+        if (resolved == nsPath || [resolved isEqualToString:nsPath]) {
+            return path;
+        }
+        if (resolved.length < bufsize) {
+            strlcpy(buffer, resolved.UTF8String, bufsize);
+            return buffer;
+        }
+    }
+    return path;
+}
+
+#pragma mark - C / POSIX Rebinding (JITLess-safe via fishhook)
+
+static int (*orig_open)(const char *path, int oflag, ...);
+static FILE *(*orig_fopen)(const char *filename, const char *mode);
+static int (*orig_stat)(const char *path, struct stat *buf);
+static int (*orig_lstat)(const char *path, struct stat *buf);
+static int (*orig_access)(const char *path, int mode);
+static DIR *(*orig_opendir)(const char *filename);
+static void *(*orig_dlopen)(const char *path, int mode);
+
+static int hook_open(const char *path, int oflag, ...) {
+    char buf[PATH_MAX];
+    const char *resolved = LCResolveVirtualCPath(path, buf, sizeof(buf));
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode_t mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+        return orig_open(resolved, oflag, mode);
+    }
+    return orig_open(resolved, oflag);
+}
+
+static FILE *hook_fopen(const char *filename, const char *mode) {
+    char buf[PATH_MAX];
+    return orig_fopen(LCResolveVirtualCPath(filename, buf, sizeof(buf)), mode);
+}
+
+static int hook_stat(const char *path, struct stat *buf) {
+    char tmp[PATH_MAX];
+    return orig_stat(LCResolveVirtualCPath(path, tmp, sizeof(tmp)), buf);
+}
+
+static int hook_lstat(const char *path, struct stat *buf) {
+    char tmp[PATH_MAX];
+    return orig_lstat(LCResolveVirtualCPath(path, tmp, sizeof(tmp)), buf);
+}
+
+static int hook_access(const char *path, int mode) {
+    char tmp[PATH_MAX];
+    return orig_access(LCResolveVirtualCPath(path, tmp, sizeof(tmp)), mode);
+}
+
+static DIR *hook_opendir(const char *filename) {
+    char tmp[PATH_MAX];
+    return orig_opendir(LCResolveVirtualCPath(filename, tmp, sizeof(tmp)));
+}
+
+static void *hook_dlopen(const char *path, int mode) {
+    char tmp[PATH_MAX];
+    return orig_dlopen(LCResolveVirtualCPath(path, tmp, sizeof(tmp)), mode);
+}
+
+#pragma mark - Swizzle Helpers
+
+static void LCSwizzleInstanceMethod(Class cls, SEL origSel, SEL swizzledSel) {
+    if (!cls) return;
+    Method origMethod = class_getInstanceMethod(cls, origSel);
+    Method swizMethod = class_getInstanceMethod(cls, swizzledSel);
+    if (!origMethod || !swizMethod) return;
+
+    if (class_addMethod(cls, origSel, method_getImplementation(swizMethod), method_getTypeEncoding(swizMethod))) {
+        class_replaceMethod(cls, swizzledSel, method_getImplementation(origMethod), method_getTypeEncoding(origMethod));
+    } else {
+        method_exchangeImplementations(origMethod, swizMethod);
+    }
+}
+
+static void LCSwizzleClassMethod(Class cls, SEL origSel, SEL swizzledSel) {
+    if (!cls) return;
+    Class metaCls = object_getClass((id)cls);
+    LCSwizzleInstanceMethod(metaCls, origSel, swizzledSel);
+}
+
+#pragma mark - CFPrefsPlistSource (NSUserDefaults / CFPreferences Redirect)
+
+static BOOL LCIsAppleDomain(NSString *domain) {
+    return [domain hasPrefix:@"com.apple."] ||
+           [domain hasPrefix:@"group.com.apple."] ||
+           [domain hasPrefix:@"systemgroup.com.apple."];
+}
+
+@implementation NSObject (LCJBPrefsHook)
+
+- (id)lcjb_initWithDomain:(CFStringRef)domain
+                       user:(CFStringRef)user
+                     byHost:(bool)host
+              containerPath:(CFStringRef)containerPath
+      containingPreferences:(id)arg5 {
+    NSString *nsDomain = (__bridge NSString *)domain;
+    if (nsDomain && !LCIsAppleDomain(nsDomain)) {
+        // Nếu domain khác app đang chạy (tức là domain của tweak), trỏ về SharedContainer
+        if (!gGuestAppBundleId || ![nsDomain isEqualToString:gGuestAppBundleId]) {
+            if (user == kCFPreferencesAnyUser) {
+                user = kCFPreferencesCurrentUser;
+            }
+            return [self lcjb_initWithDomain:domain
+                                        user:user
+                                      byHost:host
+                               containerPath:(__bridge CFStringRef)gSharedContainerPath
+                       containingPreferences:arg5];
+        }
+    }
+    return [self lcjb_initWithDomain:domain
+                                user:user
+                              byHost:host
+                       containerPath:containerPath
+               containingPreferences:arg5];
+}
+
+@end
+
+#pragma mark - Foundation / UIKit Hooks
+
+@implementation NSBundle (LCJBShim)
+
++ (instancetype)lcjb_bundleWithPath:(NSString *)path {
+    return [self lcjb_bundleWithPath:LCResolveVirtualPath(path)];
+}
+
++ (instancetype)lcjb_bundleWithURL:(NSURL *)url {
+    if (url.isFileURL) {
+        NSString *resolved = LCResolveVirtualPath(url.path);
+        if (![resolved isEqualToString:url.path]) {
+            url = [NSURL fileURLWithPath:resolved];
+        }
+    }
+    return [self lcjb_bundleWithURL:url];
+}
+
+- (instancetype)lcjb_initWithPath:(NSString *)path {
+    return [self lcjb_initWithPath:LCResolveVirtualPath(path)];
+}
+
+@end
+
+@implementation NSFileManager (LCJBShim)
+
+- (BOOL)lcjb_fileExistsAtPath:(NSString *)path {
+    return [self lcjb_fileExistsAtPath:LCResolveVirtualPath(path)];
+}
+
+- (BOOL)lcjb_fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory {
+    return [self lcjb_fileExistsAtPath:LCResolveVirtualPath(path) isDirectory:isDirectory];
+}
+
+- (NSArray<NSString *> *)lcjb_contentsOfDirectoryAtPath:(NSString *)path error:(NSError **)error {
+    return [self lcjb_contentsOfDirectoryAtPath:LCResolveVirtualPath(path) error:error];
+}
+
+- (NSArray<NSString *> *)lcjb_subpathsOfDirectoryAtPath:(NSString *)path error:(NSError **)error {
+    return [self lcjb_subpathsOfDirectoryAtPath:LCResolveVirtualPath(path) error:error];
+}
+
+- (NSDictionary<NSFileAttributeKey, id> *)lcjb_attributesOfItemAtPath:(NSString *)path error:(NSError **)error {
+    return [self lcjb_attributesOfItemAtPath:LCResolveVirtualPath(path) error:error];
+}
+
+@end
+
+@implementation NSDictionary (LCJBShim)
+
++ (id)lcjb_dictionaryWithContentsOfFile:(NSString *)path {
+    return [self lcjb_dictionaryWithContentsOfFile:LCResolveVirtualPath(path)];
+}
+
+- (id)lcjb_initWithContentsOfFile:(NSString *)path {
+    return [self lcjb_initWithContentsOfFile:LCResolveVirtualPath(path)];
+}
+
+@end
+
+@implementation NSData (LCJBShim)
+
++ (instancetype)lcjb_dataWithContentsOfFile:(NSString *)path {
+    return [self lcjb_dataWithContentsOfFile:LCResolveVirtualPath(path)];
+}
+
+@end
+
+@implementation UIImage (LCJBShim)
+
++ (UIImage *)lcjb_imageWithContentsOfFile:(NSString *)path {
+    return [self lcjb_imageWithContentsOfFile:LCResolveVirtualPath(path)];
+}
+
+@end
+
+#pragma mark - TweakSettings Utility Action Hook
+
+@implementation NSObject (LCTweakSettingsHook)
+
+- (void)lcjb_handleActionForType:(NSString *)actionType {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *keyWindow = nil;
+        for (UIWindowScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (scene.activationState == UISceneActivationStateForegroundActive) {
+                for (UIWindow *w in scene.windows) {
+                    if (w.isKeyWindow) { keyWindow = w; break; }
+                }
+            }
+            if (keyWindow) break;
+        }
+        UIViewController *topVC = keyWindow.rootViewController;
+        while (topVC.presentedViewController) topVC = topVC.presentedViewController;
+
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"LiveContainer"
+                             message:[NSString stringWithFormat:@"Hành động '%@' không khả dụng trong sandbox. Vui lòng đóng và mở lại app đích trong LiveContainer để áp dụng cài đặt.", actionType]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [topVC presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+@end
+
+#pragma mark - Constructor
+
+__attribute__((constructor))
+static void LCJBShimInit(void) {
+    @autoreleasepool {
+        const char *homeC = getenv("HOME");
+        if (homeC) {
+            gGuestAppHomePath = [NSString stringWithUTF8String:homeC];
+        }
+
+        if ([NSUserDefaults respondsToSelector:@selector(lcGuestAppId)]) {
+            gGuestAppBundleId = [NSUserDefaults lcGuestAppId];
+        }
+        if (!gGuestAppBundleId) {
+            gGuestAppBundleId = NSBundle.mainBundle.bundleIdentifier;
+        }
+
+        // Xác định thư mục Tweaks (hỗ trợ cả Private và Shared App Group)
+        const char *lcHomeC = getenv("LC_HOME_PATH");
+        NSString *privateTweaks = lcHomeC ? [[NSString stringWithUTF8String:lcHomeC] stringByAppendingPathComponent:@"Documents/Tweaks"] : nil;
+        NSString *sharedTweaks = nil;
+        if ([NSUserDefaults respondsToSelector:@selector(lcAppGroupPath)]) {
+            NSString *groupPath = [NSUserDefaults lcAppGroupPath];
+            if (groupPath.length > 0) {
+                sharedTweaks = [groupPath stringByAppendingPathComponent:@"LiveContainer/Tweaks"];
+            }
+        }
+
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if ([NSUserDefaults respondsToSelector:@selector(isSharedApp)] && [NSUserDefaults isSharedApp] && sharedTweaks) {
+            gTweaksRootPath = sharedTweaks;
+        } else if (sharedTweaks && [fm fileExistsAtPath:[sharedTweaks stringByAppendingPathComponent:@"RootFS"]]) {
+            gTweaksRootPath = sharedTweaks;
+        } else {
+            gTweaksRootPath = privateTweaks ?: sharedTweaks;
+        }
+
+        if (!gTweaksRootPath) return;
+
+        gRootFSPath = [gTweaksRootPath stringByAppendingPathComponent:@"RootFS"];
+        gSharedContainerPath = [gTweaksRootPath stringByAppendingPathComponent:@"SharedContainer"];
+        gSharedPrefsPath = [gSharedContainerPath stringByAppendingPathComponent:@"Library/Preferences"];
+
+        // Khởi tạo sẵn cây thư mục ảo
+        NSArray<NSString *> *dirs = @[
+            [gRootFSPath stringByAppendingPathComponent:@"Library/Application Support"],
+            [gRootFSPath stringByAppendingPathComponent:@"Library/PreferenceLoader/Preferences"],
+            [gRootFSPath stringByAppendingPathComponent:@"Library/PreferenceBundles"],
+            gSharedPrefsPath
+        ];
+        for (NSString *dir in dirs) {
+            if (![fm fileExistsAtPath:dir]) {
+                [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            }
+        }
+
+        // 1. Hook CFPrefsPlistSource (chạy sau NUDGuestHooksInit của LiveContainer)
+        Class cfPrefsClass = NSClassFromString(@"CFPrefsPlistSource");
+        if (cfPrefsClass) {
+            SEL origInit = NSSelectorFromString(@"initWithDomain:user:byHost:containerPath:containingPreferences:");
+            SEL swizInit = @selector(lcjb_initWithDomain:user:byHost:containerPath:containingPreferences:);
+            Method m = class_getInstanceMethod(NSObject.class, swizInit);
+            class_addMethod(cfPrefsClass, swizInit, method_getImplementation(m), method_getTypeEncoding(m));
+            LCSwizzleInstanceMethod(cfPrefsClass, origInit, swizInit);
+        }
+
+        // 2. Hook Foundation & UIKit
+        LCSwizzleClassMethod(NSBundle.class, @selector(bundleWithPath:), @selector(lcjb_bundleWithPath:));
+        LCSwizzleClassMethod(NSBundle.class, @selector(bundleWithURL:), @selector(lcjb_bundleWithURL:));
+        LCSwizzleInstanceMethod(NSBundle.class, @selector(initWithPath:), @selector(lcjb_initWithPath:));
+
+        LCSwizzleInstanceMethod(NSFileManager.class, @selector(fileExistsAtPath:), @selector(lcjb_fileExistsAtPath:));
+        LCSwizzleInstanceMethod(NSFileManager.class, @selector(fileExistsAtPath:isDirectory:), @selector(lcjb_fileExistsAtPath:isDirectory:));
+        LCSwizzleInstanceMethod(NSFileManager.class, @selector(contentsOfDirectoryAtPath:error:), @selector(lcjb_contentsOfDirectoryAtPath:error:));
+        LCSwizzleInstanceMethod(NSFileManager.class, @selector(subpathsOfDirectoryAtPath:error:), @selector(lcjb_subpathsOfDirectoryAtPath:error:));
+        LCSwizzleInstanceMethod(NSFileManager.class, @selector(attributesOfItemAtPath:error:), @selector(lcjb_attributesOfItemAtPath:error:));
+
+        LCSwizzleClassMethod(NSDictionary.class, @selector(dictionaryWithContentsOfFile:), @selector(lcjb_dictionaryWithContentsOfFile:));
+        LCSwizzleInstanceMethod(NSDictionary.class, @selector(initWithContentsOfFile:), @selector(lcjb_initWithContentsOfFile:));
+        LCSwizzleClassMethod(NSData.class, @selector(dataWithContentsOfFile:), @selector(lcjb_dataWithContentsOfFile:));
+        LCSwizzleClassMethod(UIImage.class, @selector(imageWithContentsOfFile:), @selector(lcjb_imageWithContentsOfFile:));
+
+        // 3. Hook nút Respring/UICache nếu đang chạy TweakSettings
+        Class tsDelegate = NSClassFromString(@"TSAppDelegate");
+        if (tsDelegate) {
+            SEL origAction = NSSelectorFromString(@"handleActionForType:");
+            SEL swizAction = @selector(lcjb_handleActionForType:);
+            Method m = class_getInstanceMethod(NSObject.class, swizAction);
+            class_addMethod(tsDelegate, swizAction, method_getImplementation(m), method_getTypeEncoding(m));
+            LCSwizzleInstanceMethod(tsDelegate, origAction, swizAction);
+        }
+
+        // 4. Rebind C/POSIX symbols qua fishhook (không cần JIT)
+        struct rebinding rebindings[] = {
+            {"open", (void *)hook_open, (void **)&orig_open},
+            {"fopen", (void *)hook_fopen, (void **)&orig_fopen},
+            {"stat", (void *)hook_stat, (void **)&orig_stat},
+            {"lstat", (void *)hook_lstat, (void **)&orig_lstat},
+            {"access", (void *)hook_access, (void **)&orig_access},
+            {"opendir", (void *)hook_opendir, (void **)&orig_opendir},
+            {"dlopen", (void *)hook_dlopen, (void **)&orig_dlopen}
+        };
+        rebind_symbols(rebindings, sizeof(rebindings) / sizeof(rebindings[0]));
+
+        NSLog(@"[LCJBShim] Initialized! RootFS=%@, SharedPrefs=%@", gRootFSPath, gSharedPrefsPath);
+    }
+}

@@ -87,6 +87,16 @@ static NSString *LCResolveVirtualPath(NSString *path) {
     return path;
 }
 
+static NSURL *LCResolveVirtualURL(NSURL *url) {
+    if (url && url.isFileURL) {
+        NSString *resolved = LCResolveVirtualPath(url.path);
+        if (resolved && ![resolved isEqualToString:url.path]) {
+            return [NSURL fileURLWithPath:resolved];
+        }
+    }
+    return url;
+}
+
 static const char *LCResolveVirtualCPath(const char *path, char *buffer, size_t bufsize) {
     if (!path || path[0] != '/') return path;
     @autoreleasepool {
@@ -225,17 +235,15 @@ static BOOL LCIsAppleDomain(NSString *domain) {
 }
 
 + (instancetype)lcjb_bundleWithURL:(NSURL *)url {
-    if (url.isFileURL) {
-        NSString *resolved = LCResolveVirtualPath(url.path);
-        if (![resolved isEqualToString:url.path]) {
-            url = [NSURL fileURLWithPath:resolved];
-        }
-    }
-    return [self lcjb_bundleWithURL:url];
+    return [self lcjb_bundleWithURL:LCResolveVirtualURL(url)];
 }
 
 - (instancetype)lcjb_initWithPath:(NSString *)path {
     return [self lcjb_initWithPath:LCResolveVirtualPath(path)];
+}
+
+- (instancetype)lcjb_initWithURL:(NSURL *)url {
+    return [self lcjb_initWithURL:LCResolveVirtualURL(url)];
 }
 
 @end
@@ -270,6 +278,10 @@ static BOOL LCIsAppleDomain(NSString *domain) {
     return [self lcjb_dictionaryWithContentsOfFile:LCResolveVirtualPath(path)];
 }
 
++ (id)lcjb_dictionaryWithContentsOfURL:(NSURL *)url error:(NSError **)error {
+    return [self lcjb_dictionaryWithContentsOfURL:LCResolveVirtualURL(url) error:error];
+}
+
 - (id)lcjb_initWithContentsOfFile:(NSString *)path {
     return [self lcjb_initWithContentsOfFile:LCResolveVirtualPath(path)];
 }
@@ -280,6 +292,22 @@ static BOOL LCIsAppleDomain(NSString *domain) {
 
 + (instancetype)lcjb_dataWithContentsOfFile:(NSString *)path {
     return [self lcjb_dataWithContentsOfFile:LCResolveVirtualPath(path)];
+}
+
++ (instancetype)lcjb_dataWithContentsOfFile:(NSString *)path options:(NSDataReadingOptions)readOptionsMask error:(NSError **)errorPtr {
+    return [self lcjb_dataWithContentsOfFile:LCResolveVirtualPath(path) options:readOptionsMask error:errorPtr];
+}
+
++ (instancetype)lcjb_dataWithContentsOfURL:(NSURL *)url options:(NSDataReadingOptions)readOptionsMask error:(NSError **)errorPtr {
+    return [self lcjb_dataWithContentsOfURL:LCResolveVirtualURL(url) options:readOptionsMask error:errorPtr];
+}
+
+- (instancetype)lcjb_initWithContentsOfFile:(NSString *)path {
+    return [self lcjb_initWithContentsOfFile:LCResolveVirtualPath(path)];
+}
+
+- (instancetype)lcjb_initWithContentsOfFile:(NSString *)path options:(NSDataReadingOptions)readOptionsMask error:(NSError **)errorPtr {
+    return [self lcjb_initWithContentsOfFile:LCResolveVirtualPath(path) options:readOptionsMask error:errorPtr];
 }
 
 @end
@@ -414,6 +442,7 @@ static void LCJBShimInit(void) {
         LCSwizzleClassMethod(NSBundle.class, @selector(bundleWithPath:), @selector(lcjb_bundleWithPath:));
         LCSwizzleClassMethod(NSBundle.class, @selector(bundleWithURL:), @selector(lcjb_bundleWithURL:));
         LCSwizzleInstanceMethod(NSBundle.class, @selector(initWithPath:), @selector(lcjb_initWithPath:));
+        LCSwizzleInstanceMethod(NSBundle.class, @selector(initWithURL:), @selector(lcjb_initWithURL:));
 
         LCSwizzleInstanceMethod(NSFileManager.class, @selector(fileExistsAtPath:), @selector(lcjb_fileExistsAtPath:));
         LCSwizzleInstanceMethod(NSFileManager.class, @selector(fileExistsAtPath:isDirectory:), @selector(lcjb_fileExistsAtPath:isDirectory:));
@@ -422,8 +451,15 @@ static void LCJBShimInit(void) {
         LCSwizzleInstanceMethod(NSFileManager.class, @selector(attributesOfItemAtPath:error:), @selector(lcjb_attributesOfItemAtPath:error:));
 
         LCSwizzleClassMethod(NSDictionary.class, @selector(dictionaryWithContentsOfFile:), @selector(lcjb_dictionaryWithContentsOfFile:));
+        LCSwizzleClassMethod(NSDictionary.class, @selector(dictionaryWithContentsOfURL:error:), @selector(lcjb_dictionaryWithContentsOfURL:error:));
         LCSwizzleInstanceMethod(NSDictionary.class, @selector(initWithContentsOfFile:), @selector(lcjb_initWithContentsOfFile:));
+
         LCSwizzleClassMethod(NSData.class, @selector(dataWithContentsOfFile:), @selector(lcjb_dataWithContentsOfFile:));
+        LCSwizzleClassMethod(NSData.class, @selector(dataWithContentsOfFile:options:error:), @selector(lcjb_dataWithContentsOfFile:options:error:));
+        LCSwizzleClassMethod(NSData.class, @selector(dataWithContentsOfURL:options:error:), @selector(lcjb_dataWithContentsOfURL:options:error:));
+        LCSwizzleInstanceMethod(NSData.class, @selector(initWithContentsOfFile:), @selector(lcjb_initWithContentsOfFile:));
+        LCSwizzleInstanceMethod(NSData.class, @selector(initWithContentsOfFile:options:error:), @selector(lcjb_initWithContentsOfFile:options:error:));
+
         LCSwizzleClassMethod(UIImage.class, @selector(imageWithContentsOfFile:), @selector(lcjb_imageWithContentsOfFile:));
 
         // 3. Hooks riêng cho TweakSettings

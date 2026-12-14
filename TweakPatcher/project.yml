@@ -1,6 +1,6 @@
 name: TweakPatcher
 options:
-  bundleIdPrefix: com.lcjbshim
+  bundleIdPrefix: com.3nderdev
   deploymentTarget:
     iOS: "15.0"
 
@@ -19,7 +19,7 @@ targets:
       path: TweakPatcher/Info.plist
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.lcjbshim.tweakpatcher
+        PRODUCT_BUNDLE_IDENTIFIER: com.3nderdev.tweakpatcher
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: TweakPatcher/TweakPatcher-Bridging-Header.h
         ENABLE_BITCODE: NO

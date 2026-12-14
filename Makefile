@@ -5,7 +5,7 @@ CFLAGS := -arch arm64 -isysroot $(SDK_PATH) -miphoneos-version-min=15.0 -fobjc-a
 OUT_DIR := build/Tweaks
 ROOTFS_DIR := $(OUT_DIR)/RootFS
 
-all: $(OUT_DIR)/LCJBShim.dylib $(OUT_DIR)/DemoTweak.dylib rootfs
+all: $(OUT_DIR)/LCJBShim.dylib $(OUT_DIR)/DemoTweak.dylib $(OUT_DIR)/libSandy.dylib rootfs
 
 $(OUT_DIR)/LCJBShim.dylib: LCJBShim/LCJBShim.m LCJBShim/fishhook.c LCJBShim/fishhook.h
 	@mkdir -p $(OUT_DIR)
@@ -21,11 +21,19 @@ $(OUT_DIR)/DemoTweak.dylib: DemoTweak/DemoTweak.m
 		DemoTweak/DemoTweak.m -o $@
 	xcrun strip -x $@
 
+$(OUT_DIR)/libSandy.dylib: libSandy/libSandy.c
+	@mkdir -p $(OUT_DIR)
+	$(CC) -arch arm64 -isysroot $(SDK_PATH) -miphoneos-version-min=15.0 -O2 -Wall \
+		-dynamiclib -install_name @rpath/libSandy.dylib \
+		libSandy/libSandy.c -o $@
+	xcrun strip -x $@
+
 rootfs:
 	@mkdir -p "$(ROOTFS_DIR)/Library/PreferenceLoader/Preferences"
 	@mkdir -p "$(ROOTFS_DIR)/Library/PreferenceBundles/DemoTweakPrefs.bundle"
 	@mkdir -p "$(ROOTFS_DIR)/Library/Application Support/DemoTweak"
 	cp DemoTweak/Resources/DemoTweak.plist "$(ROOTFS_DIR)/Library/PreferenceLoader/Preferences/DemoTweak.plist"
+	cp LCJBShim/Resources/LCJBShim.plist "$(ROOTFS_DIR)/Library/PreferenceLoader/Preferences/LCJBShim.plist"
 	cp DemoTweak/Resources/BundleInfo.plist "$(ROOTFS_DIR)/Library/PreferenceBundles/DemoTweakPrefs.bundle/Info.plist"
 	cp DemoTweak/Resources/Root.plist "$(ROOTFS_DIR)/Library/PreferenceBundles/DemoTweakPrefs.bundle/Root.plist"
 	cp DemoTweak/Resources/config.json "$(ROOTFS_DIR)/Library/Application Support/DemoTweak/config.json"

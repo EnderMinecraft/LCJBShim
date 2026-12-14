@@ -25,11 +25,44 @@ static NSString *gSharedContainerPath = nil;
 static NSString *gSharedPrefsPath = nil;
 static NSString *gGuestAppHomePath = nil;
 static NSString *gGuestAppBundleId = nil;
+static NSString *gShimPrefsFilePath = nil;
+static NSString *gShimLogFilePath = nil;
+
+static BOOL gShimEnabled = YES;
+static BOOL gVirtualRootFSEnabled = YES;
+static BOOL gSharedPrefsEnabled = YES;
+static BOOL gUsrLibFallbackEnabled = YES;
+static BOOL gDebugLogEnabled = NO;
+
+static void LCJBLog(NSString *format, ...) {
+    if (!gDebugLogEnabled || !gShimLogFilePath) return;
+    va_list args;
+    va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", gGuestAppBundleId ?: @"?", msg];
+    FILE *fp = fopen(gShimLogFilePath.UTF8String, "a");
+    if (fp) {
+        fputs(line.UTF8String, fp);
+        fclose(fp);
+    }
+}
+
+static void LCJBLoadPrefs(void) {
+    if (!gShimPrefsFilePath) return;
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:gShimPrefsFilePath];
+    if (![dict isKindOfClass:NSDictionary.class]) return;
+    if (dict[@"enabled"] != nil) gShimEnabled = [dict[@"enabled"] boolValue];
+    if (dict[@"virtualRootFS"] != nil) gVirtualRootFSEnabled = [dict[@"virtualRootFS"] boolValue];
+    if (dict[@"sharedPrefs"] != nil) gSharedPrefsEnabled = [dict[@"sharedPrefs"] boolValue];
+    if (dict[@"usrLibFallback"] != nil) gUsrLibFallbackEnabled = [dict[@"usrLibFallback"] boolValue];
+    if (dict[@"debugLog"] != nil) gDebugLogEnabled = [dict[@"debugLog"] boolValue];
+}
 
 #pragma mark - Path Redirection
 
 static NSString *LCResolveVirtualPath(NSString *path) {
-    if (!path || path.length == 0 || !gRootFSPath) {
+    if (!path || path.length == 0 || !gRootFSPath || !gVirtualRootFSEnabled) {
         return path;
     }
 
@@ -46,7 +79,7 @@ static NSString *LCResolveVirtualPath(NSString *path) {
         wasRootless = YES;
     }
 
-
+    // 1. Dữ liệu Preferences hardcode (/var/mobile/Library/Preferences/...) -> SharedPrefs
     if ([normalized hasPrefix:@"/var/mobile/Library/Preferences/"]) {
         NSString *rel = [normalized substringFromIndex:@"/var/mobile/Library/Preferences/".length];
         return [gSharedPrefsPath stringByAppendingPathComponent:rel];
@@ -55,6 +88,7 @@ static NSString *LCResolveVirtualPath(NSString *path) {
         return gSharedPrefsPath;
     }
 
+    // 2. Dữ liệu runtime (/var/mobile/Library/Application Support/...) -> Container riêng của Guest App
     if ([normalized hasPrefix:@"/var/mobile/Library/Application Support/"]) {
         if (gGuestAppHomePath) {
             NSString *rel = [normalized substringFromIndex:@"/var/mobile/Library/Application Support/".length];
@@ -62,7 +96,7 @@ static NSString *LCResolveVirtualPath(NSString *path) {
         }
     }
 
-
+    // 3. Tài nguyên tĩnh & PreferenceLoader / PreferenceBundles -> RootFS ảo dùng chung
     NSArray<NSString *> *virtualPrefixes = @[
         @"/Library/Application Support",
         @"/Library/PreferenceLoader",
@@ -77,9 +111,23 @@ static NSString *LCResolveVirtualPath(NSString *path) {
         }
     }
 
+    if (gUsrLibFallbackEnabled && [normalized hasPrefix:@"/usr/lib/"]) {
+        NSString *candidate = [gRootFSPath stringByAppendingString:normalized];
+        if (access(candidate.UTF8String, F_OK) == 0) {
+            LCJBLog(@"usr/lib -> %@", candidate);
+            return candidate;
+        }
+        NSString *flatCandidate = [gTweaksRootPath stringByAppendingPathComponent:normalized.lastPathComponent];
+        if (access(flatCandidate.UTF8String, F_OK) == 0) {
+            LCJBLog(@"usr/lib (flat) -> %@", flatCandidate);
+            return flatCandidate;
+        }
+    }
+
     if (wasRootless) {
         NSString *candidate = [gRootFSPath stringByAppendingString:normalized];
         if (access(candidate.UTF8String, F_OK) == 0) {
+            LCJBLog(@"rootless -> %@", candidate);
             return candidate;
         }
     }
@@ -164,7 +212,13 @@ static DIR *hook_opendir(const char *filename) {
 
 static void *hook_dlopen(const char *path, int mode) {
     char tmp[PATH_MAX];
-    return orig_dlopen(LCResolveVirtualCPath(path, tmp, sizeof(tmp)), mode);
+    const char *resolved = LCResolveVirtualCPath(path, tmp, sizeof(tmp));
+    void *handle = orig_dlopen(resolved, mode);
+    if (!handle && gDebugLogEnabled && resolved) {
+        const char *err = dlerror();
+        LCJBLog(@"dlopen FAIL (%s): %s", resolved, err ?: "unknown");
+    }
+    return handle;
 }
 
 #pragma mark - Swizzle Helpers
@@ -205,7 +259,7 @@ static BOOL LCIsAppleDomain(NSString *domain) {
       containingPreferences:(id)arg5 {
     NSString *nsDomain = (__bridge NSString *)domain;
     if (nsDomain && !LCIsAppleDomain(nsDomain)) {
-
+        // Nếu domain khác app đang chạy (tức là domain của tweak), gọi thẳng IMP gốc của Apple với gSharedContainerPath
         if (!gGuestAppBundleId || ![nsDomain isEqualToString:gGuestAppBundleId]) {
             if (user == kCFPreferencesAnyUser) {
                 user = kCFPreferencesCurrentUser;
@@ -343,7 +397,7 @@ static BOOL LCIsAppleDomain(NSString *domain) {
 
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:@"LiveContainer"
-                             message:[NSString stringWithFormat:@"'%@' is unavailable in sandbox environment. Please restart the targeted app to apply changes", actionType]
+                             message:[NSString stringWithFormat:@"Hành động '%@' không khả dụng trong sandbox. Vui lòng đóng và mở lại app đích trong LiveContainer để áp dụng cài đặt.", actionType]
                       preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
         [topVC presentViewController:alert animated:YES completion:nil];
@@ -373,6 +427,116 @@ static BOOL LCIsAppleDomain(NSString *domain) {
 }
 
 @end
+
+#pragma mark - Dynamic LCJBShimPrefsController (TweakSettings UI)
+
+@interface NSObject (LCJBPreferencesPrivate)
++ (id)preferenceSpecifierNamed:(NSString *)title target:(id)target set:(SEL)set get:(SEL)get detail:(Class)detail cell:(NSInteger)cell edit:(Class)edit;
++ (id)groupSpecifierWithName:(NSString *)name;
+- (void)setProperty:(id)property forKey:(NSString *)key;
+- (id)propertyForKey:(NSString *)key;
+- (void)setButtonAction:(SEL)action;
+@end
+
+static id lcjb_prefs_specifiers(id self, SEL _cmd) {
+    NSArray *existing = [self valueForKey:@"_specifiers"];
+    if (existing) return existing;
+
+    Class PSSpecifierCls = NSClassFromString(@"PSSpecifier");
+    if (!PSSpecifierCls) return @[];
+
+    NSMutableArray *specs = [NSMutableArray array];
+
+    id grp1 = [PSSpecifierCls groupSpecifierWithName:@"LCJBShim"];
+    [grp1 setProperty:@"Changes take effect after relaunching the target app in LiveContainer." forKey:@"footerText"];
+    [specs addObject:grp1];
+
+    NSArray *items = @[
+        @{@"label": @"Enabled", @"key": @"enabled", @"default": @YES},
+        @{@"label": @"Virtual RootFS (/var/jb, /Library)", @"key": @"virtualRootFS", @"default": @YES},
+        @{@"label": @"Shared Preferences (SharedContainer)", @"key": @"sharedPrefs", @"default": @YES},
+        @{@"label": @"Runtime /usr/lib Fallback", @"key": @"usrLibFallback", @"default": @YES},
+        @{@"label": @"Debug Log (Tweaks/lcjbshim.log)", @"key": @"debugLog", @"default": @NO},
+    ];
+
+    for (NSDictionary *item in items) {
+        id spec = [PSSpecifierCls preferenceSpecifierNamed:item[@"label"]
+                                                    target:self
+                                                       set:@selector(lcjb_setPreferenceValue:specifier:)
+                                                       get:@selector(lcjb_readPreferenceValue:)
+                                                    detail:Nil
+                                                      cell:6 /* PSSwitchCell */
+                                                      edit:Nil];
+        [spec setProperty:item[@"key"] forKey:@"key"];
+        [spec setProperty:item[@"default"] forKey:@"default"];
+        [specs addObject:spec];
+    }
+
+    id grp2 = [PSSpecifierCls groupSpecifierWithName:@"Diagnostics"];
+    [specs addObject:grp2];
+
+    id clearBtn = [PSSpecifierCls preferenceSpecifierNamed:@"Clear Debug Log"
+                                                    target:self
+                                                       set:NULL
+                                                       get:NULL
+                                                    detail:Nil
+                                                      cell:13 /* PSButtonCell */
+                                                      edit:Nil];
+    if ([clearBtn respondsToSelector:@selector(setButtonAction:)]) {
+        [clearBtn setButtonAction:@selector(lcjb_clearDebugLog:)];
+    }
+    [specs addObject:clearBtn];
+
+    [self setValue:[specs copy] forKey:@"_specifiers"];
+    return [self valueForKey:@"_specifiers"];
+}
+
+static id lcjb_prefs_readValue(id self, SEL _cmd, id specifier) {
+    NSString *key = [specifier propertyForKey:@"key"];
+    NSDictionary *dict = gShimPrefsFilePath ? [NSDictionary dictionaryWithContentsOfFile:gShimPrefsFilePath] : nil;
+    if (key && dict[key] != nil) {
+        return dict[key];
+    }
+    return [specifier propertyForKey:@"default"];
+}
+
+static void lcjb_prefs_setValue(id self, SEL _cmd, id value, id specifier) {
+    NSString *key = [specifier propertyForKey:@"key"];
+    if (!key || !gShimPrefsFilePath) return;
+    NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithContentsOfFile:gShimPrefsFilePath] ?: [NSMutableDictionary dictionary];
+    if (value) {
+        dict[key] = value;
+    } else {
+        [dict removeObjectForKey:key];
+    }
+    [dict writeToFile:gShimPrefsFilePath atomically:YES];
+    LCJBLoadPrefs();
+}
+
+static void lcjb_prefs_clearLog(id self, SEL _cmd, id specifier) {
+    if (gShimLogFilePath) {
+        [NSFileManager.defaultManager removeItemAtPath:gShimLogFilePath error:nil];
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"LCJBShim"
+                                                                   message:@"Debug log cleared."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [(UIViewController *)self presentViewController:alert animated:YES completion:nil];
+}
+
+static void LCJBRegisterPrefsController(void) {
+    Class psList = NSClassFromString(@"PSListController");
+    if (!psList || NSClassFromString(@"LCJBShimPrefsController")) return;
+
+    Class cls = objc_allocateClassPair(psList, "LCJBShimPrefsController", 0);
+    if (!cls) return;
+
+    class_addMethod(cls, @selector(specifiers), (IMP)lcjb_prefs_specifiers, "@@:");
+    class_addMethod(cls, @selector(lcjb_readPreferenceValue:), (IMP)lcjb_prefs_readValue, "@@:@");
+    class_addMethod(cls, @selector(lcjb_setPreferenceValue:specifier:), (IMP)lcjb_prefs_setValue, "v@:@@");
+    class_addMethod(cls, @selector(lcjb_clearDebugLog:), (IMP)lcjb_prefs_clearLog, "v@:@");
+    objc_registerClassPair(cls);
+}
 
 #pragma mark - Constructor
 
@@ -415,6 +579,8 @@ static void LCJBShimInit(void) {
         gRootFSPath = [gTweaksRootPath stringByAppendingPathComponent:@"RootFS"];
         gSharedContainerPath = [gTweaksRootPath stringByAppendingPathComponent:@"SharedContainer"];
         gSharedPrefsPath = [gSharedContainerPath stringByAppendingPathComponent:@"Library/Preferences"];
+        gShimPrefsFilePath = [gSharedPrefsPath stringByAppendingPathComponent:@"com.lcjbshim.prefs.plist"];
+        gShimLogFilePath = [gTweaksRootPath stringByAppendingPathComponent:@"lcjbshim.log"];
 
         NSArray<NSString *> *dirs = @[
             [gRootFSPath stringByAppendingPathComponent:@"Library/Application Support"],
@@ -428,8 +594,15 @@ static void LCJBShimInit(void) {
             }
         }
 
+        LCJBLoadPrefs();
+        LCJBRegisterPrefsController();
+        if (!gShimEnabled) {
+            NSLog(@"[LCJBShim] Disabled via com.lcjbshim.prefs.plist");
+            return;
+        }
 
-        Class cfPrefsClass = NSClassFromString(@"CFPrefsPlistSource");
+        // 1. Hook CFPrefsPlistSource & giữ lại IMP gốc của Apple từ hook_initWithDomain của LiveContainer
+        Class cfPrefsClass = gSharedPrefsEnabled ? NSClassFromString(@"CFPrefsPlistSource") : Nil;
         if (cfPrefsClass) {
             gCFPrefsOrigSel = NSSelectorFromString(@"initWithDomain:user:byHost:containerPath:containingPreferences:");
             SEL lcHookSel = NSSelectorFromString(@"hook_initWithDomain:user:byHost:containerPath:containingPreferences:");
@@ -444,7 +617,7 @@ static void LCJBShimInit(void) {
             LCSwizzleInstanceMethod(cfPrefsClass, gCFPrefsOrigSel, swizInit);
         }
 
-
+        // 2. Hook Foundation & UIKit
         LCSwizzleClassMethod(NSBundle.class, @selector(bundleWithPath:), @selector(lcjb_bundleWithPath:));
         LCSwizzleClassMethod(NSBundle.class, @selector(bundleWithURL:), @selector(lcjb_bundleWithURL:));
         LCSwizzleInstanceMethod(NSBundle.class, @selector(initWithPath:), @selector(lcjb_initWithPath:));
@@ -468,7 +641,7 @@ static void LCJBShimInit(void) {
 
         LCSwizzleClassMethod(UIImage.class, @selector(imageWithContentsOfFile:), @selector(lcjb_imageWithContentsOfFile:));
 
-
+        // 3. Hooks riêng cho TweakSettings
         Class tsDelegate = NSClassFromString(@"TSAppDelegate");
         if (tsDelegate) {
             SEL origAction = NSSelectorFromString(@"handleActionForType:");
@@ -496,7 +669,7 @@ static void LCJBShimInit(void) {
             LCSwizzleInstanceMethod(tsPrefsRoot, origSetVC, swizSetVC);
         }
 
-
+        // 4. Rebind C/POSIX symbols qua fishhook
         struct rebinding rebindings[] = {
             {"open", (void *)hook_open, (void **)&orig_open},
             {"fopen", (void *)hook_fopen, (void **)&orig_fopen},

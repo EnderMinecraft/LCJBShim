@@ -141,6 +141,8 @@ static NSError *applySignature(NSURL *url, NSDictionary *parameters) {
     return status == errSecSuccess ? nil : (error ?: securityError(status, @"Could not sign the executable"));
 }
 
+static void fixMachO(NSURL *file);
+
 static NSError *signFile(NSURL *url, NSDictionary *parameters) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *directory = [url.URLByDeletingLastPathComponent URLByAppendingPathComponent:

@@ -46,7 +46,7 @@ final class PatcherViewModel: ObservableObject {
             }
         }
 
-        let defaultsCls: AnyClass = NSUserDefaults.self
+        let defaultsCls: AnyClass = UserDefaults.self
         let groupSel = NSSelectorFromString("lcAppGroupPath")
         if defaultsCls.responds(to: groupSel),
            let groupPath = (defaultsCls as AnyObject).perform(groupSel)?.takeUnretainedValue() as? String,
@@ -117,8 +117,7 @@ final class PatcherViewModel: ObservableObject {
     }
 
     private func validateSilently(data: Data, password: String) -> Bool {
-        var err: NSError?
-        return LCCertWrapper.certificate(withPKCS12Data: data, password: password, error: &err) != nil
+        (try? LCCertWrapper.certificate(withPKCS12Data: data, password: password)) != nil
     }
 
     private func validateAndStore(data: Data, password: String, persist: Bool) {

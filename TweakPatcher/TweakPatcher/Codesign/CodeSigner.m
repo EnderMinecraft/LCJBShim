@@ -116,6 +116,7 @@ static NSArray<NSURL *> *nestedMachOFiles(NSURL *bundleURL, NSError **error) {
 }
 
 static NSError *applySignature(NSURL *url, NSDictionary *parameters) {
+    installAppleDevelopmentIntermediate();
     SecCodeSignerRef signer = NULL;
     OSStatus status = SecCodeSignerCreate((__bridge CFDictionaryRef)parameters, kSecCSDefaultFlags, &signer);
     if (status != errSecSuccess) return securityError(status, @"Could not create the code signer");
@@ -150,7 +151,13 @@ static NSError *signFile(NSURL *url, NSDictionary *parameters) {
     // Replace the original with a newly signed inode so the kernel discards its cached signature.
     NSURL *copy = [directory URLByAppendingPathComponent:url.lastPathComponent isDirectory:NO];
     if ([fm copyItemAtURL:url toURL:copy error:&error]) {
+        LCPatchMachOFixupARM64eSlice(copy.fileSystemRepresentation);
+        fixMachO(copy);
         error = applySignature(copy, parameters);
+        if (!error && !LCCheckCodeSignature(copy.fileSystemRepresentation)) {
+            error = [NSError errorWithDomain:NSOSStatusErrorDomain code:errSecCSInvalidFlags
+                                    userInfo:@{NSLocalizedDescriptionKey: @"Kernel rejected signature (F_ADDFILESIGS_RETURN failed). Original file kept."}];
+        }
         if (!error && rename(copy.fileSystemRepresentation, url.fileSystemRepresentation) != 0) {
             error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
         }
@@ -195,7 +202,6 @@ static void signFiles(NSArray<NSURL *> *files, NSData *data, NSString *password,
     NSMutableArray<NSString *> *failures = [NSMutableArray array];
     for (NSURL *url in files) {
         @autoreleasepool {
-            fixMachO(url);
             NSError *fileError = signFile(url, parameters);
             if (fileError) {
                 [failures addObject:[NSString stringWithFormat:@"%@: %@", url.path, fileError.localizedDescription]];
@@ -248,6 +254,10 @@ static void signFiles(NSArray<NSURL *> *files, NSData *data, NSString *password,
     });
     if (error) NSLog(@"[LC] %@", error);
     return error == nil;
+}
+
++ (BOOL)isSignatureValidAtURL:(NSURL *)fileURL {
+    return LCCheckCodeSignature(fileURL.fileSystemRepresentation);
 }
 
 @end

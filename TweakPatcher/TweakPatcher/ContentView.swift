@@ -12,6 +12,7 @@ final class PatcherViewModel: ObservableObject {
     @Published var tweaksFolderURL: URL?
     @Published var lcDocsURL: URL?
     @Published var forceUsrLib: Bool = false
+    @Published var forceResign: Bool = false
     @Published var isBusy: Bool = false
     @Published var logs: [String] = []
 
@@ -175,17 +176,25 @@ final class PatcherViewModel: ObservableObject {
         }
         let pass = UserDefaults.standard.string(forKey: savedPassKey) ?? ""
         let force = forceUsrLib
+        let forceSign = forceResign
         isBusy = true
-        log("--- Starting Patch & Sign (\(urls.count) binary/binaries) ---")
+        log("--- Scanning \(urls.count) binary/binaries ---")
 
         DispatchQueue.global(qos: .userInitiated).async {
+            var toSign: [URL] = []
             for fileURL in urls {
                 do {
                     let res = try MachOPatcher.patchFile(at: fileURL, forceUsrLib: force)
+                    let sigValid = !res.changed && SecuritySigner.isSignatureValid(at: fileURL)
+                    if forceSign || res.changed || !sigValid {
+                        toSign.append(fileURL)
+                    }
                     DispatchQueue.main.async {
                         if res.changed || !res.logs.isEmpty {
                             self.log("File: \(fileURL.lastPathComponent)")
                             res.logs.forEach { self.log("  \($0)") }
+                        } else if sigValid && !forceSign {
+                            self.log("[SKIP] \(fileURL.lastPathComponent) (already signed & valid)")
                         }
                     }
                 } catch {
@@ -195,10 +204,19 @@ final class PatcherViewModel: ObservableObject {
                 }
             }
 
-            SecuritySigner.sign(withFileURLs: urls, key: certData, pass: pass) { success, error in
+            if toSign.isEmpty {
+                DispatchQueue.main.async {
+                    self.log("[DONE] All binaries are already patched and validly signed.")
+                    self.isBusy = false
+                    onComplete?()
+                }
+                return
+            }
+
+            SecuritySigner.sign(withFileURLs: toSign, key: certData, pass: pass) { success, error in
                 DispatchQueue.main.async {
                     if success {
-                        self.log("[SIGN] Success! Signed \(urls.count) binary/binaries (including .bundle executables).")
+                        self.log("[SIGN] Success! Signed \(toSign.count) binary/binaries (including .bundle executables).")
                     } else {
                         self.log("[SIGN ERR] \(error?.localizedDescription ?? "Unknown error")")
                     }
@@ -239,6 +257,7 @@ struct ContentView: View {
 
                 Section("Patch & Sign Tweaks") {
                     Toggle("Force patch unknown /usr/lib/", isOn: $vm.forceUsrLib)
+                    Toggle("Force re-sign already valid files", isOn: $vm.forceResign)
 
                     Button {
                         vm.patchAndSignAllTweaks()

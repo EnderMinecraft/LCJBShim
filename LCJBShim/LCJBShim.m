@@ -430,12 +430,15 @@ static BOOL LCIsAppleDomain(NSString *domain) {
 
 #pragma mark - Dynamic LCJBShimPrefsController (TweakSettings UI)
 
-@interface NSObject (LCJBPreferencesPrivate)
-+ (id)preferenceSpecifierNamed:(NSString *)title target:(id)target set:(SEL)set get:(SEL)get detail:(Class)detail cell:(NSInteger)cell edit:(Class)edit;
-+ (id)groupSpecifierWithName:(NSString *)name;
+@protocol LCJB_PSSpecifierProtocol <NSObject>
 - (void)setProperty:(id)property forKey:(NSString *)key;
 - (id)propertyForKey:(NSString *)key;
 - (void)setButtonAction:(SEL)action;
+@end
+
+@interface NSObject (LCJBPreferencesPrivate)
++ (id<LCJB_PSSpecifierProtocol>)preferenceSpecifierNamed:(NSString *)title target:(id)target set:(SEL)set get:(SEL)get detail:(Class)detail cell:(NSInteger)cell edit:(Class)edit;
++ (id<LCJB_PSSpecifierProtocol>)groupSpecifierWithName:(NSString *)name;
 @end
 
 static id lcjb_prefs_specifiers(id self, SEL _cmd) {
@@ -447,7 +450,7 @@ static id lcjb_prefs_specifiers(id self, SEL _cmd) {
 
     NSMutableArray *specs = [NSMutableArray array];
 
-    id grp1 = [PSSpecifierCls groupSpecifierWithName:@"LCJBShim"];
+    id<LCJB_PSSpecifierProtocol> grp1 = [PSSpecifierCls groupSpecifierWithName:@"LCJBShim"];
     [grp1 setProperty:@"Changes take effect after relaunching the target app in LiveContainer." forKey:@"footerText"];
     [specs addObject:grp1];
 
@@ -460,7 +463,7 @@ static id lcjb_prefs_specifiers(id self, SEL _cmd) {
     ];
 
     for (NSDictionary *item in items) {
-        id spec = [PSSpecifierCls preferenceSpecifierNamed:item[@"label"]
+        id<LCJB_PSSpecifierProtocol> spec = [PSSpecifierCls preferenceSpecifierNamed:item[@"label"]
                                                     target:self
                                                        set:@selector(lcjb_setPreferenceValue:specifier:)
                                                        get:@selector(lcjb_readPreferenceValue:)
@@ -472,10 +475,10 @@ static id lcjb_prefs_specifiers(id self, SEL _cmd) {
         [specs addObject:spec];
     }
 
-    id grp2 = [PSSpecifierCls groupSpecifierWithName:@"Diagnostics"];
+    id<LCJB_PSSpecifierProtocol> grp2 = [PSSpecifierCls groupSpecifierWithName:@"Diagnostics"];
     [specs addObject:grp2];
 
-    id clearBtn = [PSSpecifierCls preferenceSpecifierNamed:@"Clear Debug Log"
+    id<LCJB_PSSpecifierProtocol> clearBtn = [PSSpecifierCls preferenceSpecifierNamed:@"Clear Debug Log"
                                                     target:self
                                                        set:NULL
                                                        get:NULL
@@ -491,7 +494,7 @@ static id lcjb_prefs_specifiers(id self, SEL _cmd) {
     return [self valueForKey:@"_specifiers"];
 }
 
-static id lcjb_prefs_readValue(id self, SEL _cmd, id specifier) {
+static id lcjb_prefs_readValue(id self, SEL _cmd, id<LCJB_PSSpecifierProtocol> specifier) {
     NSString *key = [specifier propertyForKey:@"key"];
     NSDictionary *dict = gShimPrefsFilePath ? [NSDictionary dictionaryWithContentsOfFile:gShimPrefsFilePath] : nil;
     if (key && dict[key] != nil) {
@@ -500,7 +503,7 @@ static id lcjb_prefs_readValue(id self, SEL _cmd, id specifier) {
     return [specifier propertyForKey:@"default"];
 }
 
-static void lcjb_prefs_setValue(id self, SEL _cmd, id value, id specifier) {
+static void lcjb_prefs_setValue(id self, SEL _cmd, id value, id<LCJB_PSSpecifierProtocol> specifier) {
     NSString *key = [specifier propertyForKey:@"key"];
     if (!key || !gShimPrefsFilePath) return;
     NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithContentsOfFile:gShimPrefsFilePath] ?: [NSMutableDictionary dictionary];

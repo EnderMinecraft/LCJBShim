@@ -1,0 +1,33 @@
+name: TweakPatcher
+options:
+  bundleIdPrefix: com.lcjbshim
+  deploymentTarget:
+    iOS: "15.0"
+
+packages:
+  SwiftASN1:
+    url: https://github.com/apple/swift-asn1.git
+    from: 1.0.0
+
+targets:
+  TweakPatcher:
+    type: application
+    platform: iOS
+    sources:
+      - path: TweakPatcher
+    info:
+      path: TweakPatcher/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lcjbshim.tweakpatcher
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: TweakPatcher/TweakPatcher-Bridging-Header.h
+        ENABLE_BITCODE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    dependencies:
+      - package: SwiftASN1
+        product: SwiftASN1
+      - sdk: Security.framework
+      - sdk: UniformTypeIdentifiers.framework

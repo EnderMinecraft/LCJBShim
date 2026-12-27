@@ -425,6 +425,20 @@ static BOOL LCIsAppleDomain(NSString *domain) {
 
 @end
 
+#pragma mark - Legacy UIApplication Compatibility (iOS 13+ / Scene-based)
+
+@implementation UIApplication (LCJBShimLegacy)
+
+- (id)lcjb_legacyStatusBar {
+    return nil;
+}
+
+- (id)lcjb_legacyStatusBarWindow {
+    return nil;
+}
+
+@end
+
 #pragma mark - TweakSettings Utility & iOS 18+ SplitView Fix
 
 @implementation NSObject (LCTweakSettingsHook)
@@ -887,6 +901,8 @@ static void LCJBShimInit(void) {
         LCSwizzleInstanceMethod(NSData.class, @selector(initWithContentsOfFile:options:error:), @selector(lcjb_initWithContentsOfFile:options:error:));
 
         LCSwizzleClassMethod(UIImage.class, @selector(imageWithContentsOfFile:), @selector(lcjb_imageWithContentsOfFile:));
+        LCSwizzleInstanceMethod(UIApplication.class, NSSelectorFromString(@"statusBar"), @selector(lcjb_legacyStatusBar));
+        LCSwizzleInstanceMethod(UIApplication.class, NSSelectorFromString(@"statusBarWindow"), @selector(lcjb_legacyStatusBarWindow));
 
         // 3. Hooks riêng cho TweakSettings
         Class tsDelegate = NSClassFromString(@"TSAppDelegate");

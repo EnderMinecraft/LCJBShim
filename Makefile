@@ -2,13 +2,17 @@ UNAME_S := $(shell uname -s)
 
 ifeq ($(UNAME_S),Darwin)
   SDK_PATH ?= $(shell xcrun --sdk iphoneos --show-sdk-path)
-  CC       ?= xcrun --sdk iphoneos clang
-  STRIP    ?= xcrun strip
+  ifeq ($(origin CC),default)
+    CC := xcrun --sdk iphoneos clang
+  endif
+  STRIP     ?= xcrun strip
   ARCHFLAGS := -arch arm64 -miphoneos-version-min=15.0
 else
   TOOLCHAIN_BIN ?= $(THEOS)/toolchain/linux/iphone/bin
-  SDK_PATH      ?= $(firstword $(wildcard $(THEOS)/sdks/iPhoneOS*.sdk))
-  CC            ?= $(TOOLCHAIN_BIN)/clang
+  SDK_PATH      ?= $(shell ls -d $(THEOS)/sdks/iPhoneOS*.sdk 2>/dev/null | sort -V | tail -n 1)
+  ifeq ($(origin CC),default)
+    CC := $(TOOLCHAIN_BIN)/clang
+  endif
   STRIP         ?= $(firstword $(wildcard $(TOOLCHAIN_BIN)/strip $(TOOLCHAIN_BIN)/arm64-apple-darwin-strip))
   ARCHFLAGS     := -target arm64-apple-ios15.0
 endif
@@ -23,6 +27,7 @@ all: $(OUT_DIR)/LCJBShim.dylib $(OUT_DIR)/DemoTweak.dylib $(OUT_DIR)/libSandy.dy
 
 $(OUT_DIR)/LCJBShim.dylib: LCJBShim/LCJBShim.m LCJBShim/fishhook.c LCJBShim/fishhook.h
 	@mkdir -p $(OUT_DIR)
+	@echo "Using CC=$(CC) SDK_PATH=$(SDK_PATH)"
 	$(CC) $(CFLAGS) -dynamiclib -install_name @rpath/LCJBShim.dylib \
 		-framework Foundation -framework UIKit -framework CoreFoundation \
 		LCJBShim/LCJBShim.m LCJBShim/fishhook.c -o $@

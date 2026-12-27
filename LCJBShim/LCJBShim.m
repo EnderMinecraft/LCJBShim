@@ -48,6 +48,21 @@ static void LCJBLog(NSString *format, ...) {
     }
 }
 
+static void LCJBErrorLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSLog(@"[LCJBShim][ERR] %@", msg);
+    if (!gShimLogFilePath) return;
+    NSString *line = [NSString stringWithFormat:@"[%@] [ERR] %@\n", gGuestAppBundleId ?: @"?", msg];
+    FILE *fp = fopen(gShimLogFilePath.UTF8String, "a");
+    if (fp) {
+        fputs(line.UTF8String, fp);
+        fclose(fp);
+    }
+}
+
 static void LCJBLoadPrefs(void) {
     if (!gShimPrefsFilePath) return;
     NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:gShimPrefsFilePath];
@@ -303,6 +318,39 @@ static BOOL LCIsAppleDomain(NSString *domain) {
     return [self lcjb_initWithURL:LCResolveVirtualURL(url)];
 }
 
+- (BOOL)lcjb_loadAndReturnError:(NSError **)error {
+    NSString *bPath = self.bundlePath ?: @"";
+    BOOL isTracked = (gRootFSPath && [bPath hasPrefix:gRootFSPath]) ||
+                     (gTweaksRootPath && [bPath hasPrefix:gTweaksRootPath]) ||
+                     [bPath hasPrefix:@"/Library/PreferenceBundles"];
+    NSError *localError = nil;
+    BOOL ok = [self lcjb_loadAndReturnError:&localError];
+    if (!ok && isTracked) {
+        NSString *execPath = self.executablePath ?: @"(nil)";
+        NSString *dlErr = @"";
+        if (self.executablePath && access(self.executablePath.UTF8String, F_OK) == 0) {
+            void *(*dlopenFn)(const char *, int) = orig_dlopen ?: dlopen;
+            void *h = dlopenFn(self.executablePath.UTF8String, RTLD_LAZY);
+            if (!h) {
+                const char *errC = dlerror();
+                dlErr = errC ? [NSString stringWithUTF8String:errC] : @"unknown";
+            } else {
+                dlErr = @"(dlopen succeeded directly!)";
+            }
+        }
+        LCJBErrorLog(@"Bundle load FAILED: %@ | exec=%@ | NSError=%@ (%@:%ld) | dlerror=%@",
+                     bPath, execPath,
+                     localError.localizedDescription ?: @"(nil)",
+                     localError.domain ?: @"(nil)",
+                     (long)localError.code,
+                     dlErr);
+    }
+    if (error) {
+        *error = localError;
+    }
+    return ok;
+}
+
 @end
 
 @implementation NSFileManager (LCJBShim)
@@ -424,6 +472,201 @@ static BOOL LCIsAppleDomain(NSString *domain) {
         return;
     }
     [self lcjb_setViewControllers:viewControllers animated:animated];
+}
+
+@end
+
+#pragma mark - Preference Bundle Load Diagnostics
+
+@protocol LCJB_TSListControllerProtocol <NSObject>
+@optional
+- (id)specifierAtIndexPath:(NSIndexPath *)indexPath;
+@end
+
+@protocol LCJB_PSSpecifierDiagProtocol <NSObject>
+@optional
+- (id)propertyForKey:(NSString *)key;
+- (NSString *)name;
+- (Class)detailControllerClass;
+@end
+
+@interface LCJBErrorViewController : UIViewController
+@property (nonatomic, copy) NSString *diagnosticTitle;
+@property (nonatomic, copy) NSString *diagnosticText;
+@end
+
+@implementation LCJBErrorViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = self.diagnosticTitle ?: @"Bundle Load Error";
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"Copy"
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(lcjb_copyDiagnostic)];
+
+    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectZero];
+    tv.translatesAutoresizingMaskIntoConstraints = NO;
+    tv.editable = NO;
+    tv.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightRegular];
+    tv.textColor = [UIColor labelColor];
+    tv.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    tv.layer.cornerRadius = 10.0;
+    tv.textContainerInset = UIEdgeInsetsMake(12.0, 10.0, 12.0, 10.0);
+    tv.text = self.diagnosticText ?: @"No diagnostic details available.";
+    [self.view addSubview:tv];
+
+    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [tv.topAnchor constraintEqualToAnchor:g.topAnchor constant:12.0],
+        [tv.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:12.0],
+        [tv.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-12.0],
+        [tv.bottomAnchor constraintEqualToAnchor:g.bottomAnchor constant:-12.0]
+    ]];
+}
+
+- (void)lcjb_copyDiagnostic {
+    [UIPasteboard generalPasteboard].string = self.diagnosticText ?: @"";
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Copied"
+                                                                   message:@"Diagnostic log copied to clipboard."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+@end
+
+static NSString *LCJBCheckPreferenceBundle(id specifier) {
+    if (!specifier || ![specifier respondsToSelector:@selector(propertyForKey:)]) return nil;
+    id<LCJB_PSSpecifierDiagProtocol> spec = (id<LCJB_PSSpecifierDiagProtocol>)specifier;
+    NSString *lazyPath = [spec propertyForKey:@"lazy-bundle"];
+    if (![lazyPath isKindOfClass:NSString.class] || lazyPath.length == 0) {
+        return nil;
+    }
+
+    NSString *resolvedPath = LCResolveVirtualPath(lazyPath);
+    NSMutableArray<NSString *> *issues = [NSMutableArray array];
+    NSMutableString *report = [NSMutableString string];
+
+    NSString *name = ([spec respondsToSelector:@selector(name)] ? [spec name] : nil) ?: @"(unnamed)";
+    NSString *detailName = [spec propertyForKey:@"detail"];
+    NSBundle *bundle = [NSBundle bundleWithPath:resolvedPath];
+    NSDictionary *info = bundle.infoDictionary;
+    NSString *execName = info[@"CFBundleExecutable"];
+    NSString *principalName = info[@"NSPrincipalClass"];
+    NSString *execPath = bundle.executablePath;
+    NSString *rootPlistPath = [resolvedPath stringByAppendingPathComponent:@"Root.plist"];
+    BOOL rootPlistExists = [NSFileManager.defaultManager fileExistsAtPath:rootPlistPath];
+    NSDictionary *rootPlist = rootPlistExists ? [NSDictionary dictionaryWithContentsOfFile:rootPlistPath] : nil;
+    NSUInteger rootItemCount = [rootPlist[@"items"] isKindOfClass:NSArray.class] ? [rootPlist[@"items"] count] : 0;
+
+    Class psListCls = NSClassFromString(@"PSListController");
+    Class psViewCls = NSClassFromString(@"PSViewController");
+
+    [report appendFormat:@"Entry: %@\n", name];
+    [report appendFormat:@"lazy-bundle: %@\n", lazyPath];
+    [report appendFormat:@"Resolved path: %@\n", resolvedPath];
+    [report appendFormat:@"Bundle exists: %@\n", [NSFileManager.defaultManager fileExistsAtPath:resolvedPath] ? @"YES" : @"NO"];
+    [report appendFormat:@"CFBundleExecutable: %@\n", execName ?: @"(missing)"];
+    [report appendFormat:@"Executable path: %@\n", execPath ?: @"(missing)"];
+    [report appendFormat:@"Executable exists: %@\n", (execPath && access(execPath.UTF8String, F_OK) == 0) ? @"YES" : @"NO"];
+    [report appendFormat:@"NSPrincipalClass: %@\n", principalName ?: @"(missing)"];
+    [report appendFormat:@"entry.detail: %@\n", detailName ?: @"(missing)"];
+    [report appendFormat:@"Root.plist exists: %@ (items=%lu)\n", rootPlistExists ? @"YES" : @"NO", (unsigned long)rootItemCount];
+    [report appendFormat:@"PSListController loaded: %@\n", psListCls ? @"YES" : @"NO"];
+    [report appendFormat:@"PSViewController loaded: %@\n", psViewCls ? @"YES" : @"NO"];
+    [report appendString:@"\n"];
+
+    if (!bundle) {
+        [issues addObject:@"NSBundle returned nil for resolved path."];
+    } else if (execPath && access(execPath.UTF8String, F_OK) == 0) {
+        if (!bundle.isLoaded) {
+            NSError *loadErr = nil;
+            BOOL loaded = [bundle loadAndReturnError:&loadErr];
+            [report appendFormat:@"-[NSBundle loadAndReturnError:]: %@\n", loaded ? @"YES" : @"NO"];
+            if (!loaded) {
+                [report appendFormat:@"  NSError: %@ (%@:%ld)\n",
+                    loadErr.localizedDescription ?: @"(nil)",
+                    loadErr.domain ?: @"(nil)",
+                    (long)loadErr.code];
+                void *(*dlopenFn)(const char *, int) = orig_dlopen ?: dlopen;
+                void *h = dlopenFn(execPath.UTF8String, RTLD_LAZY);
+                if (!h) {
+                    const char *errC = dlerror();
+                    NSString *dlErr = errC ? [NSString stringWithUTF8String:errC] : @"unknown";
+                    [report appendFormat:@"  dlerror(): %@\n", dlErr];
+                    [issues addObject:[NSString stringWithFormat:@"dlopen failed: %@", dlErr]];
+                } else {
+                    [report appendString:@"  dlopen(): succeeded directly\n"];
+                }
+            }
+        } else {
+            [report appendString:@"Bundle already loaded: YES\n"];
+        }
+    } else {
+        [issues addObject:@"Bundle executable file is missing."];
+    }
+
+    Class detailCls = nil;
+    if ([detailName isKindOfClass:NSString.class] && detailName.length > 0) {
+        detailCls = NSClassFromString(detailName);
+    }
+    if (!detailCls && bundle.isLoaded) {
+        detailCls = bundle.principalClass;
+    }
+    if (!detailCls && [spec respondsToSelector:@selector(detailControllerClass)]) {
+        detailCls = [spec detailControllerClass];
+    }
+
+    [report appendFormat:@"Resolved detail class: %@\n", detailCls ? NSStringFromClass(detailCls) : @"(nil)"];
+    if (detailCls && psViewCls) {
+        BOOL isSub = [detailCls isSubclassOfClass:psViewCls];
+        [report appendFormat:@"Is PSViewController subclass: %@\n", isSub ? @"YES" : @"NO"];
+        if (!isSub) {
+            [issues addObject:[NSString stringWithFormat:@"%@ is not a subclass of PSViewController.", NSStringFromClass(detailCls)]];
+        }
+    } else if (!detailCls) {
+        [issues addObject:@"Could not resolve detail / NSPrincipalClass after loading bundle."];
+    }
+
+    if (issues.count == 0) {
+        return nil;
+    }
+
+    [report appendString:@"\nSummary:\n"];
+    for (NSString *issue in issues) {
+        [report appendFormat:@"- %@\n", issue];
+    }
+    return report;
+}
+
+@implementation NSObject (LCJBTSRootListHook)
+
+- (void)lcjb_ts_tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if ([self respondsToSelector:@selector(specifierAtIndexPath:)]) {
+        id spec = [(id<LCJB_TSListControllerProtocol>)self specifierAtIndexPath:indexPath];
+        NSString *diag = LCJBCheckPreferenceBundle(spec);
+        if (diag) {
+            LCJBErrorLog(@"Preference bundle diagnostic:\n%@", diag);
+            [tableView deselectRowAtIndexPath:indexPath animated:YES];
+            LCJBErrorViewController *errVC = [[LCJBErrorViewController alloc] init];
+            NSString *name = ([spec respondsToSelector:@selector(name)] ? [(id<LCJB_PSSpecifierDiagProtocol>)spec name] : nil) ?: @"Bundle";
+            errVC.diagnosticTitle = [NSString stringWithFormat:@"%@ (Error)", name];
+            errVC.diagnosticText = diag;
+            UIViewController *vcSelf = (UIViewController *)self;
+            if (vcSelf.navigationController) {
+                [vcSelf.navigationController pushViewController:errVC animated:YES];
+            } else {
+                UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:errVC];
+                [vcSelf presentViewController:nav animated:YES completion:nil];
+            }
+            return;
+        }
+    }
+    [self lcjb_ts_tableView:tableView didSelectRowAtIndexPath:indexPath];
 }
 
 @end
@@ -625,6 +868,7 @@ static void LCJBShimInit(void) {
         LCSwizzleClassMethod(NSBundle.class, @selector(bundleWithURL:), @selector(lcjb_bundleWithURL:));
         LCSwizzleInstanceMethod(NSBundle.class, @selector(initWithPath:), @selector(lcjb_initWithPath:));
         LCSwizzleInstanceMethod(NSBundle.class, @selector(initWithURL:), @selector(lcjb_initWithURL:));
+        LCSwizzleInstanceMethod(NSBundle.class, @selector(loadAndReturnError:), @selector(lcjb_loadAndReturnError:));
 
         LCSwizzleInstanceMethod(NSFileManager.class, @selector(fileExistsAtPath:), @selector(lcjb_fileExistsAtPath:));
         LCSwizzleInstanceMethod(NSFileManager.class, @selector(fileExistsAtPath:isDirectory:), @selector(lcjb_fileExistsAtPath:isDirectory:));
@@ -661,6 +905,15 @@ static void LCJBShimInit(void) {
             Method m = class_getInstanceMethod(NSObject.class, swizCollapse);
             class_addMethod(tsNavMgr, swizCollapse, method_getImplementation(m), method_getTypeEncoding(m));
             LCSwizzleInstanceMethod(tsNavMgr, origCollapse, swizCollapse);
+        }
+
+        Class tsRootList = NSClassFromString(@"TSRootListController");
+        if (tsRootList) {
+            SEL origSelect = @selector(tableView:didSelectRowAtIndexPath:);
+            SEL swizSelect = @selector(lcjb_ts_tableView:didSelectRowAtIndexPath:);
+            Method m = class_getInstanceMethod(NSObject.class, swizSelect);
+            class_addMethod(tsRootList, swizSelect, method_getImplementation(m), method_getTypeEncoding(m));
+            LCSwizzleInstanceMethod(tsRootList, origSelect, swizSelect);
         }
 
         Class tsPrefsRoot = NSClassFromString(@"TSPrefsRootController");

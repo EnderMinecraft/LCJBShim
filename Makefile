@@ -29,7 +29,7 @@ $(OUT_DIR)/LCJBShim.dylib: LCJBShim/LCJBShim.m LCJBShim/fishhook.c LCJBShim/fish
 	@mkdir -p $(OUT_DIR)
 	@echo "Using CC=$(CC) SDK_PATH=$(SDK_PATH)"
 	$(CC) $(CFLAGS) -dynamiclib -install_name @rpath/LCJBShim.dylib \
-		-framework Foundation -framework UIKit -framework CoreFoundation \
+		-framework Foundation -framework UIKit -framework CoreFoundation -framework CoreGraphics \
 		LCJBShim/LCJBShim.m LCJBShim/fishhook.c -o $@
 	@if [ -n "$(STRIP)" ] && command -v $(firstword $(STRIP)) >/dev/null 2>&1; then $(STRIP) -x $@ || true; fi
 

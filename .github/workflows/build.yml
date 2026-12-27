@@ -7,41 +7,62 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode
+      - name: Install build dependencies
         run: |
-          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
-          xcodebuild -version
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl dpkg git unzip xz-utils zip
+
+      - name: Install Linux iOS toolchain and SDKs
+        env:
+          THEOS: ${{ runner.temp }}/theos
+        run: |
+          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+
+          TOOLCHAIN_URL="https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz"
+          curl -fSL "$TOOLCHAIN_URL" -o /tmp/iOSToolchain.tar.xz
+          tar -xf /tmp/iOSToolchain.tar.xz -C "$THEOS/toolchain"
+          rm -f /tmp/iOSToolchain.tar.xz
+
+          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]; then
+            if [ -x "$THEOS/toolchain/iphone/bin/clang" ]; then
+              mkdir -p "$THEOS/toolchain/linux"
+              mv "$THEOS/toolchain/iphone" "$THEOS/toolchain/linux/iphone"
+            elif [ -x "$THEOS/toolchain/bin/clang" ]; then
+              mkdir -p "$THEOS/toolchain/linux/iphone"
+              mv "$THEOS/toolchain/"* "$THEOS/toolchain/linux/iphone/" 2>/dev/null || true
+            fi
+          fi
+          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
+
+          git clone --depth=1 https://github.com/theos/sdks.git /tmp/theos-sdks
+          cp -R /tmp/theos-sdks/*.sdk "$THEOS/sdks/"
+          rm -rf /tmp/theos-sdks
+
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
 
       - name: Build LCJBShim.dylib, DemoTweak & libSandy stub
         run: |
           make all
           ls -la build/Tweaks
 
-      - name: Clone & Build TweakSettings.ipa
+      - name: Package TweakSettings.ipa from upstream release .deb
         run: |
           git clone --depth 1 https://github.com/CreatureSurvive/TweakSettings.git TweakSettingsSrc
-          cd TweakSettingsSrc
-          xcodebuild \
-            -project TweakSettings.xcodeproj \
-            -scheme TweakSettings \
-            -sdk iphoneos \
-            -configuration Release \
-            ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            SYMROOT="$PWD/build_ts"
-
-          mkdir -p Payload
-          cp -R build_ts/Release-iphoneos/TweakSettings.app Payload/
-          zip -qr ../build/TweakSettings.ipa Payload
+          DEB="TweakSettingsSrc/Releases/com.creaturecoding.tweaksettings_1.0.7_iphoneos-arm.deb"
+          test -f "$DEB"
+          rm -rf /tmp/ts_extract Payload
+          mkdir -p /tmp/ts_extract Payload
+          dpkg-deb -x "$DEB" /tmp/ts_extract
+          cp -R /tmp/ts_extract/Applications/TweakSettings.app Payload/
+          zip -qr build/TweakSettings.ipa Payload
+          rm -rf /tmp/ts_extract Payload TweakSettingsSrc
 
       - name: Package Output Zip
         run: |

@@ -474,7 +474,12 @@ static BOOL LCIsAppleDomain(NSString *domain) {
                            ontoPrimaryViewController:primaryViewController];
     if ([secondaryViewController isKindOfClass:UINavigationController.class]) {
         UINavigationController *secNav = (UINavigationController *)secondaryViewController;
-        if (secNav.viewControllers.count == 0) {
+        id blankVC = nil;
+        @try {
+            blankVC = [self valueForKey:@"_blankListController"];
+        } @catch (NSException *ignored) {}
+        if (secNav.viewControllers.count == 0 ||
+            (secNav.viewControllers.count == 1 && blankVC && secNav.viewControllers.firstObject == blankVC)) {
             return YES;
         }
     }

@@ -1,0 +1,61 @@
+name: Build LCToolsAddOn
+
+on:
+  push:
+    branches: [ main, master, lctools-addon ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl git unzip xz-utils zip
+
+      - name: Install Linux iOS toolchain and SDKs
+        env:
+          THEOS: ${{ runner.temp }}/theos
+        run: |
+          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+
+          TOOLCHAIN_URL="https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz"
+          curl -fSL "$TOOLCHAIN_URL" -o /tmp/iOSToolchain.tar.xz
+          tar -xf /tmp/iOSToolchain.tar.xz -C "$THEOS/toolchain"
+          rm -f /tmp/iOSToolchain.tar.xz
+
+          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]; then
+            if [ -x "$THEOS/toolchain/iphone/bin/clang" ]; then
+              mkdir -p "$THEOS/toolchain/linux"
+              mv "$THEOS/toolchain/iphone" "$THEOS/toolchain/linux/iphone"
+            elif [ -x "$THEOS/toolchain/bin/clang" ]; then
+              mkdir -p "$THEOS/toolchain/linux"
+              mv "$THEOS/toolchain/"* "$THEOS/toolchain/linux/iphone/" 2>/dev/null || true
+            fi
+          fi
+          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
+
+          git clone --depth=1 https://github.com/theos/sdks.git /tmp/theos-sdks
+          cp -R /tmp/theos-sdks/*.sdk "$THEOS/sdks/"
+          rm -rf /tmp/theos-sdks
+
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+
+      - name: Build LCToolsAddOn.dylib
+        working-directory: LCToolsAddOn
+        run: |
+          make all
+          ls -lh build/LCToolsAddOn.dylib
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LCToolsAddOn
+          path: LCToolsAddOn/build/LCToolsAddOn.dylib
+          if-no-files-found: error

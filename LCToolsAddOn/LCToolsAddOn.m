@@ -24,11 +24,33 @@
 
 static NSString *const kLCToolsTabTag = @"lctools";
 static NSString *const kLCToolsPrefsDomain = @"com.3nderdev.lctoolsaddon";
+static NSString *const kLCToolsPinnedAppsKey = @"pinnedBundleIDs";
+static NSString *const kLCToolsHiddenAppsKey = @"hiddenBundleIDs";
+static NSString *const kLCToolsSortModeKey = @"appsSortMode";
+
+typedef NS_ENUM(NSInteger, LCToolsAppFilter) {
+    LCToolsAppFilterAll = 0,
+    LCToolsAppFilterPinned = 1,
+    LCToolsAppFilterTweaks = 2,
+    LCToolsAppFilterCrashes = 3
+};
+
+typedef NS_ENUM(NSInteger, LCToolsAppSort) {
+    LCToolsAppSortPinnedFirst = 0,
+    LCToolsAppSortNameAsc = 1,
+    LCToolsAppSortMostCrashes = 2,
+    LCToolsAppSortBundleID = 3
+};
 
 #pragma mark - Shared Paths
 
 static NSString *LCToolsDocumentsPath(void) {
     return [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+}
+
+static NSString *LCToolsApplicationsPath(void) {
+    NSString *docs = LCToolsDocumentsPath();
+    return docs ? [docs stringByAppendingPathComponent:@"Applications"] : nil;
 }
 
 static NSString *LCToolsTweaksRootPath(void) {
@@ -46,11 +68,6 @@ static NSString *LCToolsUIAddOnsPath(void) {
     return root ? [root stringByAppendingPathComponent:@"UIAddOns"] : nil;
 }
 
-static NSString *LCToolsRootFSPath(void) {
-    NSString *root = LCToolsTweaksRootPath();
-    return root ? [root stringByAppendingPathComponent:@"RootFS"] : nil;
-}
-
 static NSString *LCToolsSharedPrefsPath(void) {
     NSString *root = LCToolsTweaksRootPath();
     return root ? [root stringByAppendingPathComponent:@"SharedContainer/Library/Preferences"] : nil;
@@ -64,6 +81,10 @@ static NSString *LCToolsShimPrefsPath(void) {
 static NSString *LCToolsShimLogPath(void) {
     NSString *root = LCToolsTweaksRootPath();
     return root ? [root stringByAppendingPathComponent:@"lcjbshim.log"] : nil;
+}
+
+static NSUserDefaults *LCToolsDefaults(void) {
+    return [[NSUserDefaults alloc] initWithSuiteName:kLCToolsPrefsDomain];
 }
 
 static NSArray<NSString *> *LCToolsCrashLogDirs(void) {
@@ -80,15 +101,17 @@ static NSArray<NSString *> *LCToolsCrashLogDirs(void) {
     return dirs;
 }
 
-static NSArray<NSDictionary<NSString *, id> *> *LCToolsCollectCrashLogs(void) {
+static NSArray<NSDictionary<NSString *, id> *> *LCToolsCollectCrashLogsForBundle(NSString *bundleIDFilter) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableArray<NSDictionary<NSString *, id> *> *items = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSString *lowerFilter = bundleIDFilter.lowercaseString;
 
     for (NSString *dir in LCToolsCrashLogDirs()) {
         NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:nil];
         for (NSString *name in names) {
             if ([name hasPrefix:@"."]) continue;
+            if (lowerFilter.length > 0 && ![name.lowercaseString containsString:lowerFilter]) continue;
             NSString *full = [dir stringByAppendingPathComponent:name];
             if ([seen containsObject:full]) continue;
             [seen addObject:full];
@@ -109,8 +132,12 @@ static NSArray<NSDictionary<NSString *, id> *> *LCToolsCollectCrashLogs(void) {
     return items;
 }
 
+static NSArray<NSDictionary<NSString *, id> *> *LCToolsCollectCrashLogs(void) {
+    return LCToolsCollectCrashLogsForBundle(nil);
+}
+
 static BOOL LCToolsBadgeEnabled(void) {
-    NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:kLCToolsPrefsDomain];
+    NSUserDefaults *ud = LCToolsDefaults();
     return [ud objectForKey:@"showCrashBadge"] == nil || [ud boolForKey:@"showCrashBadge"];
 }
 
@@ -126,6 +153,84 @@ static void LCToolsUpdateTabBadge(void) {
         NSString *badge = count > 0 ? [NSString stringWithFormat:@"%lu", (unsigned long)count] : nil;
         [helper setBadge:badge forTab:kLCToolsTabTag];
     });
+}
+
+#pragma mark - Guest App Discovery Helpers
+
+static NSArray<NSString *> *LCToolsActiveDylibsInFolder(NSString *folderPath) {
+    if (!folderPath) return @[];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:folderPath error:nil] ?: @[];
+    NSMutableArray<NSString *> *result = [NSMutableArray array];
+    for (NSString *item in items) {
+        if ([item hasSuffix:@".disabled"]) continue;
+        if ([item hasSuffix:@".dylib"] || [item hasSuffix:@".framework"]) {
+            [result addObject:item];
+        }
+    }
+    [result sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    return result;
+}
+
+static NSArray<NSDictionary<NSString *, id> *> *LCToolsDiscoverGuestApps(void) {
+    NSString *appsDir = LCToolsApplicationsPath();
+    if (!appsDir) return @[];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:appsDir error:nil] ?: @[];
+    NSArray<NSDictionary<NSString *, id> *> *allLogs = LCToolsCollectCrashLogs();
+
+    NSMutableArray<NSDictionary<NSString *, id> *> *apps = [NSMutableArray array];
+    for (NSString *entry in entries) {
+        if (![entry hasSuffix:@".app"]) continue;
+        NSString *appPath = [appsDir stringByAppendingPathComponent:entry];
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]] ?: @{};
+        NSDictionary *lcInfo = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"LCAppInfo.plist"]] ?: @{};
+
+        NSString *bundleID = lcInfo[@"LCOrignalBundleIdentifier"]
+            ?: info[@"CFBundleIdentifier"]
+            ?: [entry stringByDeletingPathExtension];
+        NSString *displayName = info[@"CFBundleDisplayName"]
+            ?: info[@"CFBundleName"]
+            ?: [entry stringByDeletingPathExtension];
+        NSString *version = info[@"CFBundleShortVersionString"] ?: @"";
+        NSString *tweakFolder = [lcInfo[@"LCTweakFolder"] isKindOfClass:NSString.class] ? lcInfo[@"LCTweakFolder"] : @"";
+
+        NSString *lowerBID = bundleID.lowercaseString;
+        NSUInteger crashCount = 0;
+        for (NSDictionary *log in allLogs) {
+            if (lowerBID.length > 0 && [[log[@"name"] lowercaseString] containsString:lowerBID]) {
+                crashCount++;
+            }
+        }
+
+        [apps addObject:@{
+            @"name": displayName,
+            @"bundleID": bundleID,
+            @"version": version,
+            @"path": appPath,
+            @"tweakFolder": tweakFolder,
+            @"crashCount": @(crashCount)
+        }];
+    }
+    return apps;
+}
+
+static NSSet<NSString *> *LCToolsStringSetForKey(NSString *key) {
+    NSArray *arr = [LCToolsDefaults() arrayForKey:key];
+    return arr ? [NSSet setWithArray:arr] : [NSSet set];
+}
+
+static void LCToolsSetStringInDefaultsSet(NSString *key, NSString *value, BOOL included) {
+    if (!key || !value.length) return;
+    NSMutableSet<NSString *> *set = [LCToolsStringSetForKey(key) mutableCopy];
+    if (included) {
+        [set addObject:value];
+    } else {
+        [set removeObject:value];
+    }
+    NSUserDefaults *ud = LCToolsDefaults();
+    [ud setObject:set.allObjects forKey:key];
+    [ud synchronize];
 }
 
 #pragma mark - Pure Mach-O Patcher (LC_LOAD_DYLIB /usr/lib -> @rpath + LC_RPATH)
@@ -239,7 +344,6 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
             cmdOff += lc->cmdsize;
         }
 
-        // Append missing LC_RPATH commands if header padding permits
         NSArray<NSString *> *neededRpaths = @[
             hasLoaderRpath ? @"" : @"@loader_path",
             hasParentRpath ? @"" : @"@loader_path/../../../.."
@@ -370,6 +474,7 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 #pragma mark - Crash Logs List Controller
 
 @interface LCToolsCrashLogsController : UITableViewController
+@property (nonatomic, copy) NSString *bundleIDFilter;
 @end
 
 @implementation LCToolsCrashLogsController {
@@ -382,7 +487,7 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"Crash Logs";
+    self.title = self.bundleIDFilter.length > 0 ? self.bundleIDFilter : @"Crash Logs";
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithTitle:@"Clear All"
                 style:UIBarButtonItemStylePlain
@@ -399,7 +504,7 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 }
 
 - (void)reloadLogs {
-    _logs = [LCToolsCollectCrashLogs() mutableCopy];
+    _logs = [LCToolsCollectCrashLogsForBundle(self.bundleIDFilter) mutableCopy];
     [self.tableView reloadData];
     [self.refreshControl endRefreshing];
     LCToolsUpdateTabBadge();
@@ -407,8 +512,10 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 
 - (void)confirmClearAll {
     if (_logs.count == 0) return;
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Clear All Crash Logs?"
-                                                               message:@"Deletes all saved LCCrashCatcher logs."
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Clear Crash Logs?"
+                                                               message:(self.bundleIDFilter.length > 0
+                                                                        ? @"Deletes saved logs for this app."
+                                                                        : @"Deletes all saved LCCrashCatcher logs.")
                                                         preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [a addAction:[UIAlertAction actionWithTitle:@"Clear" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
@@ -469,6 +576,333 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
         [NSFileManager.defaultManager removeItemAtPath:_logs[indexPath.row][@"path"] error:nil];
         [self reloadLogs];
     }
+}
+
+@end
+
+#pragma mark - App Manager (Context Actions, Pin/Hide, Sort, Filter)
+
+@interface LCToolsAppsController : UITableViewController <UISearchResultsUpdating>
+@end
+
+@implementation LCToolsAppsController {
+    NSArray<NSDictionary<NSString *, id> *> *_allApps;
+    NSArray<NSDictionary<NSString *, id> *> *_filteredApps;
+    UISearchController *_searchController;
+    UISegmentedControl *_filterControl;
+    BOOL _showHidden;
+    LCToolsAppSort _sortMode;
+}
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Apps Manager";
+    _sortMode = (LCToolsAppSort)[LCToolsDefaults() integerForKey:kLCToolsSortModeKey];
+
+    _searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
+    _searchController.searchResultsUpdater = self;
+    _searchController.obscuresBackgroundDuringPresentation = NO;
+    _searchController.searchBar.placeholder = @"Search app name or bundle ID";
+    self.navigationItem.searchController = _searchController;
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
+
+    _filterControl = [[UISegmentedControl alloc] initWithItems:@[@"All", @"Pinned", @"Tweaks", @"Crashes"]];
+    _filterControl.selectedSegmentIndex = LCToolsAppFilterAll;
+    [_filterControl addTarget:self action:@selector(applyFiltersAndReload) forControlEvents:UIControlEventValueChanged];
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 48)];
+    _filterControl.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:_filterControl];
+    [NSLayoutConstraint activateConstraints:@[
+        [_filterControl.topAnchor constraintEqualToAnchor:header.topAnchor constant:8],
+        [_filterControl.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16],
+        [_filterControl.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16],
+        [_filterControl.bottomAnchor constraintEqualToAnchor:header.bottomAnchor constant:-8]
+    ]];
+    self.tableView.tableHeaderView = header;
+
+    self.refreshControl = [[UIRefreshControl alloc] init];
+    [self.refreshControl addTarget:self action:@selector(reloadApps) forControlEvents:UIControlEventValueChanged];
+
+    [self updateSortMenu];
+    [self reloadApps];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reloadApps];
+}
+
+- (void)updateSortMenu {
+    __weak typeof(self) weakSelf = self;
+    NSArray<UIAction *> *actions = @[
+        [UIAction actionWithTitle:@"Pinned First"
+                            image:[UIImage systemImageNamed:@"pin"]
+                       identifier:nil
+                          handler:^(UIAction *action) { [weakSelf setSortMode:LCToolsAppSortPinnedFirst]; }],
+        [UIAction actionWithTitle:@"Name (A–Z)"
+                            image:[UIImage systemImageNamed:@"textformat"]
+                       identifier:nil
+                          handler:^(UIAction *action) { [weakSelf setSortMode:LCToolsAppSortNameAsc]; }],
+        [UIAction actionWithTitle:@"Most Crashes"
+                            image:[UIImage systemImageNamed:@"exclamationmark.triangle"]
+                       identifier:nil
+                          handler:^(UIAction *action) { [weakSelf setSortMode:LCToolsAppSortMostCrashes]; }],
+        [UIAction actionWithTitle:@"Bundle ID"
+                            image:[UIImage systemImageNamed:@"barcode"]
+                       identifier:nil
+                          handler:^(UIAction *action) { [weakSelf setSortMode:LCToolsAppSortBundleID]; }],
+        [UIAction actionWithTitle:(_showHidden ? @"Hide Hidden Apps" : @"Show Hidden Apps")
+                            image:[UIImage systemImageNamed:(_showHidden ? @"eye.slash" : @"eye")]
+                       identifier:nil
+                          handler:^(UIAction *action) { [weakSelf toggleShowHidden]; }]
+    ];
+    UIMenu *menu = [UIMenu menuWithTitle:@"Sort & Display" children:actions];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"arrow.up.arrow.down.circle"]
+                 menu:menu];
+}
+
+- (void)setSortMode:(LCToolsAppSort)mode {
+    _sortMode = mode;
+    NSUserDefaults *ud = LCToolsDefaults();
+    [ud setInteger:mode forKey:kLCToolsSortModeKey];
+    [ud synchronize];
+    [self applyFiltersAndReload];
+}
+
+- (void)toggleShowHidden {
+    _showHidden = !_showHidden;
+    [self updateSortMenu];
+    [self applyFiltersAndReload];
+}
+
+- (void)reloadApps {
+    _allApps = LCToolsDiscoverGuestApps();
+    [self applyFiltersAndReload];
+    [self.refreshControl endRefreshing];
+}
+
+- (void)applyFiltersAndReload {
+    NSSet<NSString *> *pinned = LCToolsStringSetForKey(kLCToolsPinnedAppsKey);
+    NSSet<NSString *> *hidden = LCToolsStringSetForKey(kLCToolsHiddenAppsKey);
+    LCToolsAppFilter filter = (LCToolsAppFilter)_filterControl.selectedSegmentIndex;
+    NSString *query = [_searchController.searchBar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]].lowercaseString;
+
+    NSMutableArray<NSDictionary<NSString *, id> *> *result = [NSMutableArray array];
+    for (NSDictionary *app in _allApps) {
+        NSString *bid = app[@"bundleID"];
+        BOOL isPinned = [pinned containsObject:bid];
+        BOOL isHidden = [hidden containsObject:bid];
+        NSString *tweakFolder = app[@"tweakFolder"];
+        NSUInteger crashes = [app[@"crashCount"] unsignedIntegerValue];
+
+        if (isHidden && !_showHidden) continue;
+        if (filter == LCToolsAppFilterPinned && !isPinned) continue;
+        if (filter == LCToolsAppFilterTweaks && tweakFolder.length == 0) continue;
+        if (filter == LCToolsAppFilterCrashes && crashes == 0) continue;
+
+        if (query.length > 0) {
+            BOOL matchesName = [[app[@"name"] lowercaseString] containsString:query];
+            BOOL matchesBID = [bid.lowercaseString containsString:query];
+            if (!matchesName && !matchesBID) continue;
+        }
+        [result addObject:app];
+    }
+
+    [result sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        if (_sortMode == LCToolsAppSortPinnedFirst) {
+            BOOL pinA = [pinned containsObject:a[@"bundleID"]];
+            BOOL pinB = [pinned containsObject:b[@"bundleID"]];
+            if (pinA != pinB) return pinA ? NSOrderedAscending : NSOrderedDescending;
+            return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
+        }
+        if (_sortMode == LCToolsAppSortMostCrashes) {
+            NSUInteger cA = [a[@"crashCount"] unsignedIntegerValue];
+            NSUInteger cB = [b[@"crashCount"] unsignedIntegerValue];
+            if (cA != cB) return cA > cB ? NSOrderedAscending : NSOrderedDescending;
+            return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
+        }
+        if (_sortMode == LCToolsAppSortBundleID) {
+            return [a[@"bundleID"] localizedCaseInsensitiveCompare:b[@"bundleID"]];
+        }
+        return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
+    }];
+
+    _filteredApps = result;
+    [self.tableView reloadData];
+}
+
+- (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
+    [self applyFiltersAndReload];
+}
+
+- (void)openCrashLogsForApp:(NSDictionary *)app {
+    LCToolsCrashLogsController *vc = [[LCToolsCrashLogsController alloc] init];
+    vc.bundleIDFilter = app[@"bundleID"];
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
+- (void)openSharedPrefsForApp:(NSDictionary *)app {
+    NSString *bid = app[@"bundleID"];
+    NSString *prefsDir = LCToolsSharedPrefsPath();
+    NSString *path = prefsDir ? [prefsDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.plist", bid]] : nil;
+    if (!path || ![NSFileManager.defaultManager fileExistsAtPath:path]) {
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"No Shared Prefs"
+                                                                   message:[NSString stringWithFormat:@"No %@.plist found in SharedContainer/Library/Preferences.", bid]
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:a animated:YES completion:nil];
+        return;
+    }
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:path];
+    LCToolsTextViewController *vc = [[LCToolsTextViewController alloc] init];
+    vc.pageTitle = path.lastPathComponent;
+    vc.filePath = path;
+    vc.initialText = dict ? dict.description : nil;
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
+- (void)showActiveTweaksForApp:(NSDictionary *)app {
+    NSMutableString *text = [NSMutableString string];
+    [text appendFormat:@"App: %@\nBundle ID: %@\n\n", app[@"name"], app[@"bundleID"]];
+
+    NSArray<NSString *> *globalTweaks = LCToolsActiveDylibsInFolder(LCToolsGlobalTweaksPath());
+    [text appendFormat:@"Global Tweaks (Tweaks/global/):\n"];
+    if (globalTweaks.count == 0) {
+        [text appendString:@"  (none)\n"];
+    } else {
+        for (NSString *t in globalTweaks) {
+            [text appendFormat:@"  • %@\n", t];
+        }
+    }
+
+    NSString *folder = app[@"tweakFolder"];
+    [text appendFormat:@"\nAssigned Tweak Folder: %@\n", folder.length > 0 ? folder : @"(none)"];
+    if (folder.length > 0) {
+        NSString *folderPath = [LCToolsTweaksRootPath() stringByAppendingPathComponent:folder];
+        NSArray<NSString *> *perApp = LCToolsActiveDylibsInFolder(folderPath);
+        if (perApp.count == 0) {
+            [text appendString:@"  (empty)\n"];
+        } else {
+            for (NSString *t in perApp) {
+                [text appendFormat:@"  • %@\n", t];
+            }
+        }
+    }
+
+    LCToolsTextViewController *vc = [[LCToolsTextViewController alloc] init];
+    vc.pageTitle = @"Active Tweaks";
+    vc.initialText = text;
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
+- (NSArray<UIAction *> *)actionsForApp:(NSDictionary *)app {
+    NSString *bid = app[@"bundleID"];
+    BOOL isPinned = [LCToolsStringSetForKey(kLCToolsPinnedAppsKey) containsObject:bid];
+    BOOL isHidden = [LCToolsStringSetForKey(kLCToolsHiddenAppsKey) containsObject:bid];
+    __weak typeof(self) weakSelf = self;
+
+    return @[
+        [UIAction actionWithTitle:@"View App Crash Logs"
+                            image:[UIImage systemImageNamed:@"exclamationmark.triangle"]
+                       identifier:nil
+                          handler:^(UIAction *action) { [weakSelf openCrashLogsForApp:app]; }],
+        [UIAction actionWithTitle:@"Inspect Shared Prefs"
+                            image:[UIImage systemImageNamed:@"slider.horizontal.3"]
+                       identifier:nil
+                          handler:^(UIAction *action) { [weakSelf openSharedPrefsForApp:app]; }],
+        [UIAction actionWithTitle:@"Show Active Tweaks"
+                            image:[UIImage systemImageNamed:@"puzzlepiece.extension"]
+                       identifier:nil
+                          handler:^(UIAction *action) { [weakSelf showActiveTweaksForApp:app]; }],
+        [UIAction actionWithTitle:(isPinned ? @"Unpin App" : @"Pin App")
+                            image:[UIImage systemImageNamed:(isPinned ? @"pin.slash" : @"pin")]
+                       identifier:nil
+                          handler:^(UIAction *action) {
+                              LCToolsSetStringInDefaultsSet(kLCToolsPinnedAppsKey, bid, !isPinned);
+                              [weakSelf applyFiltersAndReload];
+                          }],
+        [UIAction actionWithTitle:(isHidden ? @"Unhide App" : @"Hide App")
+                            image:[UIImage systemImageNamed:(isHidden ? @"eye" : @"eye.slash")]
+                       identifier:nil
+                          handler:^(UIAction *action) {
+                              LCToolsSetStringInDefaultsSet(kLCToolsHiddenAppsKey, bid, !isHidden);
+                              [weakSelf applyFiltersAndReload];
+                          }]
+    ];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return MAX(1, (NSInteger)_filteredApps.count);
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (_filteredApps.count == 0) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.textLabel.text = @"No matching guest apps.";
+        cell.textLabel.textColor = [UIColor secondaryLabelColor];
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+
+    NSDictionary *app = _filteredApps[indexPath.row];
+    NSString *bid = app[@"bundleID"];
+    BOOL isPinned = [LCToolsStringSetForKey(kLCToolsPinnedAppsKey) containsObject:bid];
+    BOOL isHidden = [LCToolsStringSetForKey(kLCToolsHiddenAppsKey) containsObject:bid];
+    NSUInteger crashes = [app[@"crashCount"] unsignedIntegerValue];
+    NSString *folder = app[@"tweakFolder"];
+
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    NSMutableString *title = [app[@"name"] mutableCopy];
+    if (isPinned) [title insertString:@"★ " atIndex:0];
+    if (isHidden) [title appendString:@" (Hidden)"];
+    cell.textLabel.text = title;
+    cell.textLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+
+    NSMutableArray<NSString *> *meta = [NSMutableArray arrayWithObject:bid];
+    if (folder.length > 0) [meta addObject:[NSString stringWithFormat:@"Tweaks: %@", folder]];
+    if (crashes > 0) [meta addObject:[NSString stringWithFormat:@"%lu crash%@", (unsigned long)crashes, crashes == 1 ? @"" : @"es"]];
+    cell.detailTextLabel.text = [meta componentsJoinedByString:@"  •  "];
+    cell.detailTextLabel.textColor = crashes > 0 ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (_filteredApps.count == 0) return;
+    NSDictionary *app = _filteredApps[indexPath.row];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:app[@"name"]
+                                                                   message:app[@"bundleID"]
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    for (UIAction *act in [self actionsForApp:app]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:act.title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [act performWithSender:nil target:nil];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+    sheet.popoverPresentationController.sourceView = cell ?: self.view;
+    sheet.popoverPresentationController.sourceRect = cell ? cell.bounds : CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+  contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+                                      point:(CGPoint)point {
+    if (_filteredApps.count == 0) return nil;
+    NSDictionary *app = _filteredApps[indexPath.row];
+    NSArray<UIAction *> *actions = [self actionsForApp:app];
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil
+                                                   previewProvider:nil
+                                                    actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) {
+                                                        return [UIMenu menuWithTitle:app[@"name"] children:actions];
+                                                    }];
 }
 
 @end
@@ -569,7 +1003,7 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 }
 
 - (void)toggleBadge:(UISwitch *)sender {
-    NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:kLCToolsPrefsDomain];
+    NSUserDefaults *ud = LCToolsDefaults();
     [ud setBool:sender.on forKey:@"showCrashBadge"];
     [ud synchronize];
     LCToolsUpdateTabBadge();
@@ -632,31 +1066,33 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 4;
+    return 5;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case 0: return 2; // Crash Logs + Shim Log
-        case 1: return _shimToggles.count;
-        case 2: return 2; // Import .dylib to global / UIAddOns
-        case 3: return 1; // Shared Preferences backup/viewer
+        case 0: return 1; // Apps Manager
+        case 1: return 2; // Crash Logs + Shim Log
+        case 2: return _shimToggles.count;
+        case 3: return 2; // Import .dylib to global / UIAddOns
+        case 4: return 1; // Shared Preferences backup/viewer
         default: return 0;
     }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
-        case 0: return @"Diagnostics";
-        case 1: return @"LCJBShim";
-        case 2: return @"Dylib Importer & Patcher";
-        case 3: return @"Backups & Preferences";
+        case 0: return @"Apps";
+        case 1: return @"Diagnostics";
+        case 2: return @"LCJBShim";
+        case 3: return @"Dylib Importer & Patcher";
+        case 4: return @"Backups & Preferences";
         default: return nil;
     }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 2) {
+    if (section == 3) {
         return @"Rewrites non-system /usr/lib dependencies to @rpath and adds @loader_path RPATHs. Open Tweaks / Add-ons and tap Sign after importing.";
     }
     return nil;
@@ -664,6 +1100,15 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+        cell.textLabel.text = @"Apps Manager";
+        cell.imageView.image = [UIImage systemImageNamed:@"square.grid.2x2"];
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu apps", (unsigned long)LCToolsDiscoverGuestApps().count];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+
+    if (indexPath.section == 1) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         if (indexPath.row == 0) {
@@ -680,7 +1125,7 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
         return cell;
     }
 
-    if (indexPath.section == 1) {
+    if (indexPath.section == 2) {
         NSDictionary *item = _shimToggles[indexPath.row];
         NSDictionary *prefs = [self loadShimPrefs];
         BOOL val = prefs[item[@"key"]] != nil ? [prefs[item[@"key"]] boolValue] : [item[@"default"] boolValue];
@@ -695,7 +1140,7 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
         return cell;
     }
 
-    if (indexPath.section == 2) {
+    if (indexPath.section == 3) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         if (indexPath.row == 0) {
@@ -727,6 +1172,8 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 0) {
+        [self.navigationController pushViewController:[[LCToolsAppsController alloc] init] animated:YES];
+    } else if (indexPath.section == 1) {
         if (indexPath.row == 0) {
             [self.navigationController pushViewController:[[LCToolsCrashLogsController alloc] init] animated:YES];
         } else {
@@ -736,10 +1183,10 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
             vc.allowClear = YES;
             [self.navigationController pushViewController:vc animated:YES];
         }
-    } else if (indexPath.section == 2) {
+    } else if (indexPath.section == 3) {
         _pendingImportDestDir = (indexPath.row == 0) ? LCToolsGlobalTweaksPath() : LCToolsUIAddOnsPath();
         [self presentDylibPicker];
-    } else if (indexPath.section == 3) {
+    } else if (indexPath.section == 4) {
         [self.navigationController pushViewController:[[LCToolsPrefsListController alloc] init] animated:YES];
     }
 }

@@ -6,6 +6,9 @@
 #import <mach-o/fat.h>
 #import <libkern/OSByteOrder.h>
 #import <dlfcn.h>
+#import <objc/message.h>
+#import <zlib.h>
+#import <compression.h>
 
 // Minimal runtime protocols matching LiveContainer's LCUITweakHelper & NSUserDefaults hooks.
 @interface NSUserDefaults (LCToolsLCPrivate)
@@ -66,6 +69,11 @@ static NSString *LCToolsGlobalTweaksPath(void) {
 static NSString *LCToolsUIAddOnsPath(void) {
     NSString *root = LCToolsTweaksRootPath();
     return root ? [root stringByAppendingPathComponent:@"UIAddOns"] : nil;
+}
+
+static NSString *LCToolsRootFSPath(void) {
+    NSString *root = LCToolsTweaksRootPath();
+    return root ? [root stringByAppendingPathComponent:@"RootFS"] : nil;
 }
 
 static NSString *LCToolsSharedPrefsPath(void) {
@@ -236,15 +244,21 @@ static void LCToolsSetStringInDefaultsSet(NSString *key, NSString *value, BOOL i
 #pragma mark - Pure Mach-O Patcher (LC_LOAD_DYLIB /usr/lib -> @rpath + LC_RPATH)
 
 static BOOL LCToolsIsSystemDylib(NSString *path) {
-    if (!path || ![path hasPrefix:@"/usr/lib/"]) return YES;
-    NSString *name = path.lastPathComponent;
-    NSArray<NSString *> *systemPrefixes = @[
-        @"libSystem", @"libobjc", @"libc++", @"libz", @"libsqlite3",
-        @"libxml2", @"libiconv", @"libcompression", @"libbsm",
-        @"libresolv", @"libswift", @"libdispatch", @"libcore", @"libnetwork"
-    ];
-    for (NSString *prefix in systemPrefixes) {
-        if ([name hasPrefix:prefix]) return YES;
+    if (!path) return YES;
+    BOOL isUsrLib = [path hasPrefix:@"/usr/lib/"];
+    BOOL isRootlessLib = [path hasPrefix:@"/var/jb/usr/lib/"];
+    BOOL isRootlessSub = [path hasPrefix:@"/var/jb/Library/Frameworks/"] || [path hasPrefix:@"/Library/Frameworks/"];
+    if (!isUsrLib && !isRootlessLib && !isRootlessSub) return YES;
+    if (isUsrLib) {
+        NSString *name = path.lastPathComponent;
+        NSArray<NSString *> *systemPrefixes = @[
+            @"libSystem", @"libobjc", @"libc++", @"libz", @"libsqlite3",
+            @"libxml2", @"libiconv", @"libcompression", @"libbsm",
+            @"libresolv", @"libswift", @"libdispatch", @"libcore", @"libnetwork"
+        ];
+        for (NSString *prefix in systemPrefixes) {
+            if ([name hasPrefix:prefix]) return YES;
+        }
     }
     return NO;
 }
@@ -379,6 +393,577 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
     }
     if (patchedCountOut) *patchedCountOut = patchedCount;
     return summary.length > 0 ? summary : @"No non-system /usr/lib dependencies required patching.";
+}
+
+#pragma mark - .deb Unpacker (ar + gzip/xz + tar) & Import Pipeline
+
+static NSString *LCToolsTrimString(NSString *s) {
+    return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+static uint64_t LCToolsParseOctal(const char *buf, size_t len) {
+    uint64_t val = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = buf[i];
+        if (c == ' ' || c == '\0') {
+            if (val > 0) break;
+            continue;
+        }
+        if (c < '0' || c > '7') break;
+        val = (val << 3) + (uint64_t)(c - '0');
+    }
+    return val;
+}
+
+static NSData *LCToolsDecompressGzip(NSData *src, NSString **errOut) {
+    if (src.length == 0) return [NSData data];
+    z_stream strm;
+    memset(&strm, 0, sizeof(strm));
+    strm.next_in = (Bytef *)src.bytes;
+    strm.avail_in = (uInt)src.length;
+    if (inflateInit2(&strm, 16 + MAX_WBITS) != Z_OK) {
+        if (errOut) *errOut = @"Failed to initialize gzip decompressor.";
+        return nil;
+    }
+
+    NSMutableData *out = [NSMutableData dataWithCapacity:src.length * 3];
+    uint8_t chunk[65536];
+    int ret = Z_OK;
+    do {
+        strm.next_out = chunk;
+        strm.avail_out = sizeof(chunk);
+        ret = inflate(&strm, Z_NO_FLUSH);
+        if (ret != Z_OK && ret != Z_STREAM_END) {
+            inflateEnd(&strm);
+            if (errOut) *errOut = [NSString stringWithFormat:@"gzip inflate error (%d).", ret];
+            return nil;
+        }
+        size_t have = sizeof(chunk) - strm.avail_out;
+        if (have > 0) [out appendBytes:chunk length:have];
+    } while (ret != Z_STREAM_END);
+
+    inflateEnd(&strm);
+    return out;
+}
+
+static NSData *LCToolsDecompressXZ(NSData *src, NSString **errOut) {
+    if (src.length == 0) return [NSData data];
+    compression_stream strm;
+    compression_status status = compression_stream_init(&strm, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA);
+    if (status != COMPRESSION_STATUS_OK) {
+        if (errOut) *errOut = @"Failed to initialize XZ/LZMA2 decompressor.";
+        return nil;
+    }
+
+    strm.src_ptr = (const uint8_t *)src.bytes;
+    strm.src_size = src.length;
+    NSMutableData *out = [NSMutableData dataWithCapacity:src.length * 4];
+    uint8_t chunk[65536];
+
+    do {
+        strm.dst_ptr = chunk;
+        strm.dst_size = sizeof(chunk);
+        status = compression_stream_process(&strm, COMPRESSION_STREAM_FINALIZE);
+        if (status == COMPRESSION_STATUS_ERROR) {
+            compression_stream_destroy(&strm);
+            if (errOut) *errOut = @"XZ/LZMA2 decompression failed (corrupt or unsupported stream).";
+            return nil;
+        }
+        size_t have = sizeof(chunk) - strm.dst_size;
+        if (have > 0) [out appendBytes:chunk length:have];
+    } while (status == COMPRESSION_STATUS_OK);
+
+    compression_stream_destroy(&strm);
+    return out;
+}
+
+static BOOL LCToolsExtractTarData(NSData *tarData, NSString *destDir, NSString **errOut) {
+    if (tarData.length < 512) {
+        if (errOut) *errOut = @"Tar archive is too small or empty.";
+        return NO;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    const uint8_t *bytes = (const uint8_t *)tarData.bytes;
+    size_t len = tarData.length;
+    size_t off = 0;
+    NSString *gnuLongName = nil;
+
+    while (off + 512 <= len) {
+        const char *hdr = (const char *)(bytes + off);
+        BOOL allZero = YES;
+        for (int i = 0; i < 512; i++) {
+            if (hdr[i] != 0) { allZero = NO; break; }
+        }
+        if (allZero) break;
+
+        uint64_t size = LCToolsParseOctal(hdr + 124, 12);
+        char typeflag = hdr[156];
+        off += 512;
+
+        if (off + size > len) {
+            if (errOut) *errOut = @"Truncated tar entry data.";
+            return NO;
+        }
+
+        NSString *entryName = gnuLongName;
+        gnuLongName = nil;
+        if (!entryName) {
+            char nameBuf[101];
+            memcpy(nameBuf, hdr, 100);
+            nameBuf[100] = '\0';
+            NSString *baseName = [NSString stringWithUTF8String:nameBuf] ?: @"";
+
+            char prefixBuf[156];
+            memcpy(prefixBuf, hdr + 345, 155);
+            prefixBuf[155] = '\0';
+            NSString *prefix = (strncmp(hdr + 257, "ustar", 5) == 0) ? ([NSString stringWithUTF8String:prefixBuf] ?: @"") : @"";
+
+            entryName = (prefix.length > 0)
+                ? [prefix stringByAppendingPathComponent:baseName]
+                : baseName;
+        }
+
+        if (typeflag == 'L') {
+            // GNU LongName record
+            NSData *nameData = [NSData dataWithBytes:bytes + off length:(NSUInteger)size];
+            NSString *str = [[NSString alloc] initWithData:nameData encoding:NSUTF8StringEncoding];
+            if (str) {
+                gnuLongName = [str stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\0\r\n"]];
+            }
+        } else if (typeflag == '0' || typeflag == '\0' || typeflag == '5') {
+            // Normalize relative path and guard against traversal
+            while ([entryName hasPrefix:@"./"]) entryName = [entryName substringFromIndex:2];
+            while ([entryName hasPrefix:@"/"]) entryName = [entryName substringFromIndex:1];
+            NSArray<NSString *> *parts = entryName.pathComponents;
+            BOOL safe = (entryName.length > 0);
+            for (NSString *p in parts) {
+                if ([p isEqualToString:@".."]) { safe = NO; break; }
+            }
+            if (safe) {
+                NSString *target = [destDir stringByAppendingPathComponent:entryName];
+                if (typeflag == '5') {
+                    [fm createDirectoryAtPath:target withIntermediateDirectories:YES attributes:nil error:nil];
+                } else {
+                    NSString *parent = target.stringByDeletingLastPathComponent;
+                    [fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:nil];
+                    NSData *fileData = [NSData dataWithBytes:bytes + off length:(NSUInteger)size];
+                    NSError *wErr = nil;
+                    if (![fileData writeToFile:target options:NSDataWritingAtomic error:&wErr]) {
+                        if (errOut) *errOut = [NSString stringWithFormat:@"Failed writing %@: %@", entryName, wErr.localizedDescription];
+                        return NO;
+                    }
+                    uint64_t mode = LCToolsParseOctal(hdr + 100, 8);
+                    if (mode > 0) {
+                        [fm setAttributes:@{NSFilePosixPermissions: @(mode & 0777)} ofItemAtPath:target error:nil];
+                    }
+                }
+            }
+        }
+        // Advance to next 512-byte boundary
+        size_t padded = (size_t)((size + 511) & ~511ULL);
+        off += padded;
+    }
+    return YES;
+}
+
+static NSDictionary<NSString *, NSData *> *LCToolsParseArArchive(NSData *debData, NSString **errOut) {
+    static const char kArMagic[8] = "!<arch>\n";
+    if (debData.length < 8 || memcmp(debData.bytes, kArMagic, 8) != 0) {
+        if (errOut) *errOut = @"Not a valid .deb (ar) archive.";
+        return nil;
+    }
+    const uint8_t *bytes = (const uint8_t *)debData.bytes;
+    size_t len = debData.length;
+    size_t off = 8;
+    NSMutableDictionary<NSString *, NSData *> *members = [NSMutableDictionary dictionary];
+
+    while (off + 60 <= len) {
+        const char *hdr = (const char *)(bytes + off);
+        if (hdr[58] != '`' || hdr[59] != '\n') break;
+
+        char nameBuf[17];
+        memcpy(nameBuf, hdr, 16);
+        nameBuf[16] = '\0';
+        NSString *name = LCToolsTrimString([NSString stringWithUTF8String:nameBuf] ?: @"");
+        if ([name hasSuffix:@"/"]) name = [name substringToIndex:name.length - 1];
+
+        char sizeBuf[11];
+        memcpy(sizeBuf, hdr + 48, 10);
+        sizeBuf[10] = '\0';
+        unsigned long long memberSize = strtoull(sizeBuf, NULL, 10);
+        off += 60;
+
+        if (off + memberSize > len) {
+            if (errOut) *errOut = @"Truncated .deb archive member.";
+            return nil;
+        }
+        members[name] = [NSData dataWithBytes:bytes + off length:(NSUInteger)memberSize];
+        off += (size_t)memberSize;
+        if (off & 1) off++; // 2-byte alignment
+    }
+    return members;
+}
+
+static NSData *LCToolsDecompressTarMember(NSString *memberName, NSData *data, NSString **errOut) {
+    if ([memberName hasSuffix:@".tar"]) {
+        return data;
+    } else if ([memberName hasSuffix:@".tar.gz"]) {
+        return LCToolsDecompressGzip(data, errOut);
+    } else if ([memberName hasSuffix:@".tar.xz"]) {
+        return LCToolsDecompressXZ(data, errOut);
+    } else {
+        if (errOut) *errOut = [NSString stringWithFormat:@"Unsupported archive compression: %@ (supported: .tar, .tar.gz, .tar.xz).", memberName];
+        return nil;
+    }
+}
+
+static BOOL LCToolsTryAutoSignURL(NSURL *targetURL, NSString **diagOut) {
+    if (!targetURL) return NO;
+    Class lcUtils = NSClassFromString(@"LCUtils");
+    if (!lcUtils) {
+        if (diagOut) *diagOut = @"LCUtils class not found in host process.";
+        return NO;
+    }
+    Class meta = object_getClass(lcUtils);
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(meta, &count);
+    NSMutableArray<NSString *> *foundSignSelectors = [NSMutableArray array];
+
+    SEL matchedSel = NULL;
+    unsigned int matchedArgs = 0;
+    for (unsigned int i = 0; i < count; i++) {
+        SEL sel = method_getName(methods[i]);
+        NSString *selName = NSStringFromSelector(sel);
+        if ([selName rangeOfString:@"signTweak" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            [foundSignSelectors addObject:selName];
+            unsigned int nArgs = method_getNumberOfArguments(methods[i]); // includes self, _cmd
+            if (!matchedSel && ([selName isEqualToString:@"signTweaksWithTweakFolderUrl:forceSign:completionHandler:"] ||
+                                [selName isEqualToString:@"signTweaksAt:forceSign:completionHandler:"] ||
+                                [selName isEqualToString:@"signTweaksWithUrl:forceSign:completionHandler:"] ||
+                                [selName isEqualToString:@"signTweaks:forceSign:completionHandler:"] ||
+                                [selName isEqualToString:@"signTweaks:completionHandler:"])) {
+                matchedSel = sel;
+                matchedArgs = nArgs;
+            }
+        }
+    }
+    if (methods) free(methods);
+
+    if (!matchedSel) {
+        if (diagOut) {
+            *diagOut = foundSignSelectors.count > 0
+                ? [NSString stringWithFormat:@"Unrecognized LCUtils selector(s): %@", [foundSignSelectors componentsJoinedByString:@", "]]
+                : @"No signTweaks selector exposed on LCUtils.";
+        }
+        return NO;
+    }
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL signedOK = YES;
+    __block NSString *errText = nil;
+    void (^completion)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+        if (err) {
+            signedOK = NO;
+            errText = err.localizedDescription;
+        }
+        dispatch_semaphore_signal(sem);
+    };
+
+    if (matchedArgs == 5) {
+        // self, _cmd, NSURL *, BOOL, completion
+        void (*fn)(id, SEL, NSURL *, BOOL, void (^)(NSError *)) = (void *)objc_msgSend;
+        fn(lcUtils, matchedSel, targetURL, YES, completion);
+    } else if (matchedArgs == 4) {
+        // self, _cmd, NSURL *, completion
+        void (*fn)(id, SEL, NSURL *, void (^)(NSError *)) = (void *)objc_msgSend;
+        fn(lcUtils, matchedSel, targetURL, completion);
+    } else {
+        if (diagOut) *diagOut = [NSString stringWithFormat:@"Unexpected arg count (%u) for %@", matchedArgs, NSStringFromSelector(matchedSel)];
+        return NO;
+    }
+
+    dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC));
+    long waited = dispatch_semaphore_wait(sem, timeout);
+    if (waited != 0) {
+        if (diagOut) *diagOut = @"Auto-sign timed out.";
+        return NO;
+    }
+    if (!signedOK && diagOut) {
+        *diagOut = errText ?: @"Signer returned an error.";
+    }
+    return signedOK;
+}
+
+static NSString *LCToolsFindExistingSubdir(NSString *root, NSArray<NSString *> *candidates) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *rel in candidates) {
+        NSString *full = [root stringByAppendingPathComponent:rel];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:full isDirectory:&isDir] && isDir) {
+            return full;
+        }
+    }
+    return nil;
+}
+
+static NSDictionary<NSString *, id> *LCToolsInspectExtractedDeb(NSString *extractDir) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dynDir = LCToolsFindExistingSubdir(extractDir, @[
+        @"Library/MobileSubstrate/DynamicLibraries",
+        @"var/jb/Library/MobileSubstrate/DynamicLibraries",
+        @"usr/lib/TweakInject",
+        @"var/jb/usr/lib/TweakInject"
+    ]);
+    NSString *prefBundlesDir = LCToolsFindExistingSubdir(extractDir, @[
+        @"Library/PreferenceBundles",
+        @"var/jb/Library/PreferenceBundles"
+    ]);
+    NSString *prefLoaderDir = LCToolsFindExistingSubdir(extractDir, @[
+        @"Library/PreferenceLoader/Preferences",
+        @"var/jb/Library/PreferenceLoader/Preferences"
+    ]);
+    NSString *appSupportDir = LCToolsFindExistingSubdir(extractDir, @[
+        @"Library/Application Support",
+        @"var/jb/Library/Application Support"
+    ]);
+
+    NSMutableArray<NSString *> *dylibs = [NSMutableArray array];
+    NSMutableOrderedSet<NSString *> *filterBundles = [NSMutableOrderedSet orderedSet];
+    NSInteger filterPlistCount = 0;
+
+    if (dynDir) {
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dynDir error:nil] ?: @[];
+        for (NSString *name in items) {
+            NSString *ext = name.pathExtension.lowercaseString;
+            NSString *full = [dynDir stringByAppendingPathComponent:name];
+            if ([ext isEqualToString:@"dylib"]) {
+                [dylibs addObject:full];
+            } else if ([ext isEqualToString:@"plist"]) {
+                filterPlistCount++;
+                NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:full];
+                NSDictionary *filter = [plist[@"Filter"] isKindOfClass:NSDictionary.class] ? plist[@"Filter"] : nil;
+                NSArray *bundles = [filter[@"Bundles"] isKindOfClass:NSArray.class] ? filter[@"Bundles"] : nil;
+                for (id b in bundles) {
+                    if ([b isKindOfClass:NSString.class] && [(NSString *)b length] > 0) {
+                        [filterBundles addObject:b];
+                    }
+                }
+            }
+        }
+    }
+
+    NSMutableArray<NSString *> *prefBundles = [NSMutableArray array];
+    if (prefBundlesDir) {
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:prefBundlesDir error:nil] ?: @[];
+        for (NSString *name in items) {
+            if ([name.pathExtension.lowercaseString isEqualToString:@"bundle"]) {
+                [prefBundles addObject:[prefBundlesDir stringByAppendingPathComponent:name]];
+            }
+        }
+    }
+
+    NSMutableArray<NSString *> *prefLoaderPlists = [NSMutableArray array];
+    if (prefLoaderDir) {
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:prefLoaderDir error:nil] ?: @[];
+        for (NSString *name in items) {
+            if ([name.pathExtension.lowercaseString isEqualToString:@"plist"]) {
+                [prefLoaderPlists addObject:[prefLoaderDir stringByAppendingPathComponent:name]];
+            }
+        }
+    }
+
+    NSMutableArray<NSString *> *appSupportItems = [NSMutableArray array];
+    if (appSupportDir) {
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:appSupportDir error:nil] ?: @[];
+        for (NSString *name in items) {
+            [appSupportItems addObject:[appSupportDir stringByAppendingPathComponent:name]];
+        }
+    }
+
+    return @{
+        @"dylibs": dylibs,
+        @"prefBundles": prefBundles,
+        @"prefLoaderPlists": prefLoaderPlists,
+        @"appSupportItems": appSupportItems,
+        @"filterBundles": filterBundles.array ?: @[],
+        @"filterPlistCount": @(filterPlistCount),
+    };
+}
+
+static NSString *LCToolsNormalizePrefLoaderPlist(NSString *plistPath, NSString *destPath, NSArray<NSString *> *installedBundleNames) {
+    (void)installedBundleNames;
+    NSMutableDictionary *root = [[NSDictionary dictionaryWithContentsOfFile:plistPath] mutableCopy];
+    if (!root) {
+        // Fallback: raw copy if plist couldn't be parsed as a dictionary
+        [NSFileManager.defaultManager copyItemAtPath:plistPath toPath:destPath error:nil];
+        return nil;
+    }
+
+    NSMutableDictionary *entry = [root[@"entry"] isKindOfClass:NSDictionary.class] ? [root[@"entry"] mutableCopy] : nil;
+    BOOL changed = NO;
+    if (entry) {
+        NSString *bundleVal = [entry[@"bundle"] isKindOfClass:NSString.class] ? entry[@"bundle"] : nil;
+        if (bundleVal) {
+            if ([bundleVal hasPrefix:@"/var/jb/"]) {
+                bundleVal = [bundleVal substringFromIndex:7];
+                changed = YES;
+            }
+            if ([bundleVal hasPrefix:@"/Library/PreferenceBundles/"]) {
+                bundleVal = bundleVal.lastPathComponent.stringByDeletingPathExtension;
+                changed = YES;
+            } else if ([bundleVal.pathExtension.lowercaseString isEqualToString:@"bundle"]) {
+                bundleVal = bundleVal.stringByDeletingPathExtension;
+                changed = YES;
+            }
+            entry[@"bundle"] = bundleVal;
+        }
+        // Strip rootless prefix from icon path if present
+        NSString *iconVal = [entry[@"icon"] isKindOfClass:NSString.class] ? entry[@"icon"] : nil;
+        if (iconVal && [iconVal hasPrefix:@"/var/jb/"]) {
+            entry[@"icon"] = [iconVal substringFromIndex:7];
+            changed = YES;
+        }
+        root[@"entry"] = entry;
+    }
+
+    [root writeToFile:destPath atomically:YES];
+    return changed ? destPath.lastPathComponent : nil;
+}
+
+static NSString *LCToolsInstallExtractedDeb(NSDictionary<NSString *, id> *info, NSString *targetFolderPath) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *rootFS = LCToolsRootFSPath();
+    if (!targetFolderPath || !rootFS) return @"LiveContainer Tweaks path is unavailable.";
+
+    [fm createDirectoryAtPath:targetFolderPath withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSArray<NSString *> *dylibs = info[@"dylibs"] ?: @[];
+    NSArray<NSString *> *prefBundles = info[@"prefBundles"] ?: @[];
+    NSArray<NSString *> *prefLoaderPlists = info[@"prefLoaderPlists"] ?: @[];
+    NSArray<NSString *> *appSupportItems = info[@"appSupportItems"] ?: @[];
+    NSInteger skippedFilters = [info[@"filterPlistCount"] integerValue];
+
+    NSMutableArray<NSURL *> *urlsToSign = [NSMutableArray array];
+    NSInteger totalPatches = 0;
+    NSInteger installedDylibs = 0;
+    NSInteger installedBundles = 0;
+    NSInteger installedLoaders = 0;
+    NSMutableArray<NSString *> *normalizedLoaders = [NSMutableArray array];
+
+    // 1. Install & patch .dylibs (skip filter .plist files!)
+    for (NSString *src in dylibs) {
+        NSString *dst = [targetFolderPath stringByAppendingPathComponent:src.lastPathComponent];
+        [fm removeItemAtPath:dst error:nil];
+        if ([fm copyItemAtPath:src toPath:dst error:nil]) {
+            installedDylibs++;
+            NSInteger pCount = 0;
+            LCToolsPatchMachOFile(dst, &pCount);
+            totalPatches += pCount;
+            [urlsToSign addObject:[NSURL fileURLWithPath:dst]];
+        }
+    }
+
+    // 2. Install & patch PreferenceBundles -> RootFS/Library/PreferenceBundles/
+    NSString *destBundlesDir = [rootFS stringByAppendingPathComponent:@"Library/PreferenceBundles"];
+    NSMutableArray<NSString *> *installedBundleNames = [NSMutableArray array];
+    if (prefBundles.count > 0) {
+        [fm createDirectoryAtPath:destBundlesDir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    for (NSString *srcBundle in prefBundles) {
+        NSString *bundleName = srcBundle.lastPathComponent;
+        NSString *dstBundle = [destBundlesDir stringByAppendingPathComponent:bundleName];
+        [fm removeItemAtPath:dstBundle error:nil];
+        if ([fm copyItemAtPath:srcBundle toPath:dstBundle error:nil]) {
+            installedBundles++;
+            [installedBundleNames addObject:bundleName.stringByDeletingPathExtension];
+            // Patch the bundle Mach-O executable if found
+            NSDictionary *bInfo = [NSDictionary dictionaryWithContentsOfFile:[dstBundle stringByAppendingPathComponent:@"Info.plist"]];
+            NSString *execName = [bInfo[@"CFBundleExecutable"] isKindOfClass:NSString.class] ? bInfo[@"CFBundleExecutable"] : bundleName.stringByDeletingPathExtension;
+            NSString *execPath = [dstBundle stringByAppendingPathComponent:execName];
+            if ([fm fileExistsAtPath:execPath]) {
+                NSInteger pCount = 0;
+                LCToolsPatchMachOFile(execPath, &pCount);
+                totalPatches += pCount;
+                [urlsToSign addObject:[NSURL fileURLWithPath:execPath]];
+            }
+        }
+    }
+
+    // 3. Install & normalize PreferenceLoader plists -> RootFS/Library/PreferenceLoader/Preferences/
+    NSString *destLoaderDir = [rootFS stringByAppendingPathComponent:@"Library/PreferenceLoader/Preferences"];
+    if (prefLoaderPlists.count > 0) {
+        [fm createDirectoryAtPath:destLoaderDir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    for (NSString *srcPlist in prefLoaderPlists) {
+        NSString *dstPlist = [destLoaderDir stringByAppendingPathComponent:srcPlist.lastPathComponent];
+        [fm removeItemAtPath:dstPlist error:nil];
+        NSString *norm = LCToolsNormalizePrefLoaderPlist(srcPlist, dstPlist, installedBundleNames);
+        if (norm) [normalizedLoaders addObject:norm];
+        if ([fm fileExistsAtPath:dstPlist]) installedLoaders++;
+    }
+
+    // 4. Copy Application Support assets -> RootFS/Library/Application Support/
+    if (appSupportItems.count > 0) {
+        NSString *destAppSupport = [rootFS stringByAppendingPathComponent:@"Library/Application Support"];
+        [fm createDirectoryAtPath:destAppSupport withIntermediateDirectories:YES attributes:nil error:nil];
+        for (NSString *srcItem in appSupportItems) {
+            NSString *dstItem = [destAppSupport stringByAppendingPathComponent:srcItem.lastPathComponent];
+            [fm removeItemAtPath:dstItem error:nil];
+            [fm copyItemAtPath:srcItem toPath:dstItem error:nil];
+        }
+    }
+
+    // 5. Try host auto-signing via LCUtils
+    NSInteger signedCount = 0;
+    NSString *signDiag = nil;
+    for (NSURL *u in urlsToSign) {
+        NSString *oneDiag = nil;
+        if (LCToolsTryAutoSignURL(u, &oneDiag)) {
+            signedCount++;
+        } else if (!signDiag && oneDiag) {
+            signDiag = oneDiag;
+        }
+    }
+
+    NSMutableString *msg = [NSMutableString string];
+    [msg appendFormat:@"Folder: Tweaks/%@\n", targetFolderPath.lastPathComponent];
+    [msg appendFormat:@"Dylibs installed: %ld\n", (long)installedDylibs];
+    [msg appendFormat:@"Preference bundles: %ld\n", (long)installedBundles];
+    [msg appendFormat:@"PreferenceLoader plists: %ld\n", (long)installedLoaders];
+    if (normalizedLoaders.count > 0) {
+        [msg appendFormat:@"Normalized entries: %@\n", [normalizedLoaders componentsJoinedByString:@", "]];
+    }
+    [msg appendFormat:@"Filter plists skipped: %ld\n", (long)skippedFilters];
+    [msg appendFormat:@"Mach-O patches applied: %ld\n", (long)totalPatches];
+    if (urlsToSign.count > 0) {
+        if (signedCount == (NSInteger)urlsToSign.count) {
+            [msg appendFormat:@"Signing: Auto-signed %ld/%ld binaries.", (long)signedCount, (long)urlsToSign.count];
+        } else {
+            [msg appendFormat:@"Signing: %ld/%ld auto-signed.\nTap Sign in LiveContainer (%@).",
+             (long)signedCount, (long)urlsToSign.count, signDiag ?: @"manual sign needed"];
+        }
+    }
+    return msg;
+}
+
+static NSArray<NSString *> *LCToolsExistingTweakFolders(void) {
+    NSString *root = LCToolsTweaksRootPath();
+    if (!root) return @[];
+    NSSet *reserved = [NSSet setWithObjects:@"global", @"UIAddOns", @"RootFS", @"SharedContainer", nil];
+    NSArray<NSString *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil] ?: @[];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSString *name in items) {
+        if ([name hasPrefix:@"."] || [reserved containsObject:name]) continue;
+        NSString *full = [root stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if ([NSFileManager.defaultManager fileExistsAtPath:full isDirectory:&isDir] && isDir) {
+            [out addObject:name];
+        }
+    }
+    [out sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    return out;
 }
 
 #pragma mark - Text Viewer Controller
@@ -1019,6 +1604,7 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 @implementation LCToolsViewController {
     NSArray<NSDictionary *> *_shimToggles;
     NSString *_pendingImportDestDir;
+    BOOL _pendingImportIsDeb;
 }
 
 - (instancetype)init {
@@ -1074,7 +1660,7 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
         case 0: return 1; // Apps Manager
         case 1: return 2; // Crash Logs + Shim Log
         case 2: return _shimToggles.count;
-        case 3: return 2; // Import .dylib to global / UIAddOns
+        case 3: return 3; // Import .deb + Import .dylib to global / UIAddOns
         case 4: return 1; // Shared Preferences backup/viewer
         default: return 0;
     }
@@ -1085,7 +1671,7 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
         case 0: return @"Apps";
         case 1: return @"Diagnostics";
         case 2: return @"LCJBShim";
-        case 3: return @"Dylib Importer & Patcher";
+        case 3: return @"Tweak Importer & Patcher";
         case 4: return @"Backups & Preferences";
         default: return nil;
     }
@@ -1093,7 +1679,7 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 3) {
-        return @"Rewrites non-system /usr/lib dependencies to @rpath and adds @loader_path RPATHs. Open Tweaks / Add-ons and tap Sign after importing.";
+        return @"Imports .deb packages (skips filter plists, normalizes PreferenceLoader entries, patches Mach-O headers, and tries host auto-signing). You choose global or per-app folder on import.";
     }
     return nil;
 }
@@ -1144,6 +1730,9 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         if (indexPath.row == 0) {
+            cell.textLabel.text = @"Import .deb Package";
+            cell.imageView.image = [UIImage systemImageNamed:@"doc.zipper"];
+        } else if (indexPath.row == 1) {
             cell.textLabel.text = @"Import & Patch .dylib → global/";
             cell.imageView.image = [UIImage systemImageNamed:@"square.and.arrow.down"];
         } else {
@@ -1184,7 +1773,13 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
             [self.navigationController pushViewController:vc animated:YES];
         }
     } else if (indexPath.section == 3) {
-        _pendingImportDestDir = (indexPath.row == 0) ? LCToolsGlobalTweaksPath() : LCToolsUIAddOnsPath();
+        if (indexPath.row == 0) {
+            _pendingImportIsDeb = YES;
+            _pendingImportDestDir = nil;
+        } else {
+            _pendingImportIsDeb = NO;
+            _pendingImportDestDir = (indexPath.row == 1) ? LCToolsGlobalTweaksPath() : LCToolsUIAddOnsPath();
+        }
         [self presentDylibPicker];
     } else if (indexPath.section == 4) {
         [self.navigationController pushViewController:[[LCToolsPrefsListController alloc] init] animated:YES];
@@ -1202,10 +1797,22 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *src = urls.firstObject;
-    if (!src || !_pendingImportDestDir) return;
+    if (!src) return;
 
     NSString *name = src.lastPathComponent;
-    if (![name.pathExtension.lowercaseString isEqualToString:@"dylib"]) {
+    NSString *ext = name.pathExtension.lowercaseString;
+
+    if (_pendingImportIsDeb) {
+        if (![ext isEqualToString:@"deb"]) {
+            [self showAlert:@"Unsupported File" message:@"Please select a .deb package."];
+            return;
+        }
+        [self handleDebImportAtURL:src];
+        return;
+    }
+
+    if (!_pendingImportDestDir) return;
+    if (![ext isEqualToString:@"dylib"]) {
         [self showAlert:@"Unsupported File" message:@"Please select a .dylib file."];
         return;
     }
@@ -1223,10 +1830,171 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 
     NSInteger patchedCount = 0;
     NSString *patchLog = LCToolsPatchMachOFile(dest, &patchedCount);
-    NSString *msg = [NSString stringWithFormat:@"Saved to %@/%@\n\n%@\n\nNow sign it in LiveContainer.",
-                     _pendingImportDestDir.lastPathComponent, name, patchLog];
+    NSString *signDiag = nil;
+    BOOL signedOK = LCToolsTryAutoSignURL([NSURL fileURLWithPath:dest], &signDiag);
+    NSString *signNote = signedOK
+        ? @"Auto-signed via host LiveContainer."
+        : [NSString stringWithFormat:@"Tap Sign in LiveContainer (%@).", signDiag ?: @"manual sign needed"];
+    NSString *msg = [NSString stringWithFormat:@"Saved to %@/%@\n\n%@\n%@",
+                     _pendingImportDestDir.lastPathComponent, name, patchLog, signNote];
     [self showAlert:(patchedCount > 0 ? @"Imported & Patched" : @"Imported") message:msg];
     [self refreshAll];
+}
+
+- (void)handleDebImportAtURL:(NSURL *)debURL {
+    NSString *debName = debURL.lastPathComponent;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSData *debData = [NSData dataWithContentsOfURL:debURL];
+        NSString *err = nil;
+        NSDictionary<NSString *, NSData *> *members = debData ? LCToolsParseArArchive(debData, &err) : nil;
+        if (!members) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self showAlert:@"Unpack Failed" message:err ?: @"Unable to read .deb file."];
+            });
+            return;
+        }
+
+        NSString *dataKey = nil;
+        for (NSString *k in members.allKeys) {
+            if ([k hasPrefix:@"data.tar"]) { dataKey = k; break; }
+        }
+        if (!dataKey) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self showAlert:@"Unpack Failed" message:@"No data.tar.* member found in .deb package."];
+            });
+            return;
+        }
+
+        NSData *tarData = LCToolsDecompressTarMember(dataKey, members[dataKey], &err);
+        if (!tarData) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self showAlert:@"Decompression Failed" message:err ?: @"Unsupported compression."];
+            });
+            return;
+        }
+
+        NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"lctools_deb_%@", NSUUID.UUID.UUIDString]];
+        if (!LCToolsExtractTarData(tarData, tmpDir, &err)) {
+            [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self showAlert:@"Extract Failed" message:err ?: @"Failed extracting tar contents."];
+            });
+            return;
+        }
+
+        NSDictionary<NSString *, id> *info = LCToolsInspectExtractedDeb(tmpDir);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self promptFolderAndInstallDeb:debName info:info tempDir:tmpDir];
+        });
+    });
+}
+
+- (void)promptFolderAndInstallDeb:(NSString *)debName info:(NSDictionary<NSString *, id> *)info tempDir:(NSString *)tmpDir {
+    NSArray<NSString *> *dylibs = info[@"dylibs"] ?: @[];
+    NSArray<NSString *> *prefBundles = info[@"prefBundles"] ?: @[];
+    NSArray<NSString *> *filterBundles = info[@"filterBundles"] ?: @[];
+    NSInteger skippedFilters = [info[@"filterPlistCount"] integerValue];
+
+    if (dylibs.count == 0 && prefBundles.count == 0) {
+        [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+        [self showAlert:@"Nothing to Install" message:@"No tweak .dylib or .bundle files were found inside this .deb package."];
+        return;
+    }
+
+    NSString *title = [NSString stringWithFormat:@"Install %@", debName];
+    NSString *hint = [NSString stringWithFormat:@"%lu dylib(s), %lu pref bundle(s) • %ld filter plist(s) will be skipped",
+                      (unsigned long)dylibs.count, (unsigned long)prefBundles.count, (long)skippedFilters];
+    if (filterBundles.count > 0) {
+        hint = [hint stringByAppendingFormat:@"\nTargets: %@", [filterBundles componentsJoinedByString:@", "]];
+    }
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title
+                                                                   message:hint
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    NSString *tweaksRoot = LCToolsTweaksRootPath();
+
+    void (^installToFolder)(NSString *) = ^(NSString *destPath) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *summary = LCToolsInstallExtractedDeb(info, destPath);
+            [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self showAlert:@"Import Complete" message:summary];
+                [self refreshAll];
+            });
+        });
+    };
+
+    // Suggest matching installed guest app folder(s) from in-memory filter plist
+    NSArray<NSDictionary<NSString *, id> *> *apps = LCToolsDiscoverGuestApps();
+    NSMutableSet<NSString *> *addedFolders = [NSMutableSet set];
+    for (NSString *bid in filterBundles) {
+        for (NSDictionary *app in apps) {
+            if ([app[@"bundleID"] isEqualToString:bid]) {
+                NSString *folder = [app[@"tweakFolder"] length] > 0 ? app[@"tweakFolder"] : bid;
+                if ([addedFolders containsObject:folder]) continue;
+                [addedFolders addObject:folder];
+                NSString *label = [NSString stringWithFormat:@"Per-App: %@ (%@)", app[@"name"] ?: bid, folder];
+                [sheet addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                    installToFolder([tweaksRoot stringByAppendingPathComponent:folder]);
+                }]];
+            }
+        }
+    }
+
+    // Global & UIAddOns
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Global (Tweaks/global/)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        installToFolder(LCToolsGlobalTweaksPath());
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Host UI Add-on (Tweaks/UIAddOns/)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        installToFolder(LCToolsUIAddOnsPath());
+    }]];
+
+    // Existing custom per-app folders (cap at 5 to keep sheet neat)
+    NSArray<NSString *> *existing = LCToolsExistingTweakFolders();
+    NSInteger shown = 0;
+    for (NSString *folder in existing) {
+        if ([addedFolders containsObject:folder] || shown >= 5) continue;
+        shown++;
+        [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Existing: Tweaks/%@/", folder]
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            installToFolder([tweaksRoot stringByAppendingPathComponent:folder]);
+        }]];
+    }
+
+    // New custom folder
+    [sheet addAction:[UIAlertAction actionWithTitle:@"New Per-App Folder…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"New Tweak Folder"
+                                                                        message:@"Enter a folder name under Documents/Tweaks/ (e.g. an app bundle ID or custom name)."
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+        [prompt addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = filterBundles.firstObject ?: @"com.example.app";
+            tf.text = filterBundles.firstObject;
+            tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        }];
+        [prompt addAction:[UIAlertAction actionWithTitle:@"Install" style:UIAlertActionStyleDefault handler:^(UIAlertAction *ok) {
+            NSString *raw = LCToolsTrimString(prompt.textFields.firstObject.text ?: @"");
+            NSString *clean = [raw stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+            if (clean.length == 0) {
+                [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+                return;
+            }
+            installToFolder([tweaksRoot stringByAppendingPathComponent:clean]);
+        }]];
+        [prompt addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *c) {
+            [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+        }]];
+        [self presentViewController:prompt animated:YES completion:nil];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *c) {
+        [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+    }]];
+
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)showAlert:(NSString *)title message:(NSString *)message {

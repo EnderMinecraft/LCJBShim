@@ -13,6 +13,7 @@
 + (NSString *)lcAppGroupPath;
 + (NSString *)lcGuestAppId;
 + (bool)isSharedApp;
++ (NSDictionary *)guestAppInfo;
 @end
 
 typedef id (*CFPrefsInitIMP)(id, SEL, CFStringRef, CFStringRef, bool, CFStringRef, id);
@@ -25,6 +26,8 @@ static NSString *gSharedContainerPath = nil;
 static NSString *gSharedPrefsPath = nil;
 static NSString *gGuestAppHomePath = nil;
 static NSString *gGuestAppBundleId = nil;
+static NSString *gGlobalTweaksPath = nil;
+static NSString *gGuestTweakFolderPath = nil;
 static NSString *gShimPrefsFilePath = nil;
 static NSString *gShimLogFilePath = nil;
 
@@ -127,15 +130,18 @@ static NSString *LCResolveVirtualPath(NSString *path) {
     }
 
     if (gUsrLibFallbackEnabled && [normalized hasPrefix:@"/usr/lib/"]) {
-        NSString *candidate = [gRootFSPath stringByAppendingString:normalized];
-        if (access(candidate.UTF8String, F_OK) == 0) {
-            LCJBLog(@"usr/lib -> %@", candidate);
-            return candidate;
-        }
-        NSString *flatCandidate = [gTweaksRootPath stringByAppendingPathComponent:normalized.lastPathComponent];
-        if (access(flatCandidate.UTF8String, F_OK) == 0) {
-            LCJBLog(@"usr/lib (flat) -> %@", flatCandidate);
-            return flatCandidate;
+        NSString *fileName = normalized.lastPathComponent;
+        NSArray<NSString *> *candidates = @[
+            [gRootFSPath stringByAppendingString:normalized],
+            gGlobalTweaksPath ? [gGlobalTweaksPath stringByAppendingPathComponent:fileName] : @"",
+            gGuestTweakFolderPath ? [gGuestTweakFolderPath stringByAppendingPathComponent:fileName] : @"",
+            [gTweaksRootPath stringByAppendingPathComponent:fileName]
+        ];
+        for (NSString *candidate in candidates) {
+            if (candidate.length > 0 && access(candidate.UTF8String, F_OK) == 0) {
+                LCJBLog(@"usr/lib -> %@", candidate);
+                return candidate;
+            }
         }
     }
 
@@ -840,6 +846,17 @@ static void LCJBShimInit(void) {
         }
 
         if (!gTweaksRootPath) return;
+
+        // LiveContainer (post-add-on update) stores global tweaks under Tweaks/global
+        // and selected per-app tweak folders under Tweaks/<LCTweakFolder>.
+        gGlobalTweaksPath = [gTweaksRootPath stringByAppendingPathComponent:@"global"];
+        if ([NSUserDefaults respondsToSelector:@selector(guestAppInfo)]) {
+            NSDictionary *info = [NSUserDefaults guestAppInfo];
+            NSString *folderName = [info isKindOfClass:NSDictionary.class] ? info[@"LCTweakFolder"] : nil;
+            if ([folderName isKindOfClass:NSString.class] && folderName.length > 0) {
+                gGuestTweakFolderPath = [gTweaksRootPath stringByAppendingPathComponent:folderName];
+            }
+        }
 
         gRootFSPath = [gTweaksRootPath stringByAppendingPathComponent:@"RootFS"];
         gSharedContainerPath = [gTweaksRootPath stringByAppendingPathComponent:@"SharedContainer"];

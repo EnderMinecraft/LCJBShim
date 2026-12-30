@@ -286,7 +286,7 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
         for (uint32_t i = 0; i < nfat; i++) {
             uint32_t cputype = swap ? OSSwapBigToHostInt32(archs[i].cputype) : archs[i].cputype;
             uint32_t offset = swap ? OSSwapBigToHostInt32(archs[i].offset) : archs[i].offset;
-            if (cputype == CPU_TYPE_ARM64 && offset + sizeof(struct mach_header_64) <= data.length) {
+            if (cputype == CPU_TYPE_ARM64 && offset <= data.length && data.length - offset >= sizeof(struct mach_header_64)) {
                 [sliceOffsets addObject:@(offset)];
             }
         }
@@ -332,8 +332,11 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
                 uint32_t strOff = rc->path.offset;
                 if (strOff < lc->cmdsize) {
                     const char *str = (const char *)lc + strOff;
-                    if (strcmp(str, "@loader_path") == 0) hasLoaderRpath = YES;
-                    if (strcmp(str, "@loader_path/../../../..") == 0) hasParentRpath = YES;
+                    size_t maxLen = lc->cmdsize - strOff;
+                    if (strnlen(str, maxLen) < maxLen) {
+                        if (strcmp(str, "@loader_path") == 0) hasLoaderRpath = YES;
+                        if (strcmp(str, "@loader_path/../../../..") == 0) hasParentRpath = YES;
+                    }
                 }
             } else if (lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB || lc->cmd == LC_REEXPORT_DYLIB) {
                 if (lc->cmdsize >= sizeof(struct dylib_command)) {
@@ -342,7 +345,7 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
                     if (strOff < lc->cmdsize) {
                         char *str = (char *)lc + strOff;
                         size_t maxLen = lc->cmdsize - strOff;
-                        NSString *dylibPath = [NSString stringWithUTF8String:str];
+                        NSString *dylibPath = (strnlen(str, maxLen) < maxLen) ? [NSString stringWithUTF8String:str] : nil;
                         if (dylibPath && !LCToolsIsSystemDylib(dylibPath)) {
                             NSString *newPath = [NSString stringWithFormat:@"@rpath/%@", dylibPath.lastPathComponent];
                             if (newPath.length + 1 <= maxLen) {
@@ -397,6 +400,8 @@ static NSString *LCToolsPatchMachOFile(NSString *filePath, NSInteger *patchedCou
 
 #pragma mark - .deb Unpacker (ar + gzip/xz + tar) & Import Pipeline
 
+static const size_t kLCToolsMaxDecompressedBytes = 256ULL * 1024ULL * 1024ULL; // 256 MB safety cap
+
 static NSString *LCToolsTrimString(NSString *s) {
     return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
@@ -417,6 +422,10 @@ static uint64_t LCToolsParseOctal(const char *buf, size_t len) {
 
 static NSData *LCToolsDecompressGzip(NSData *src, NSString **errOut) {
     if (src.length == 0) return [NSData data];
+    if (src.length > kLCToolsMaxDecompressedBytes) {
+        if (errOut) *errOut = @"Compressed gzip stream exceeds size limit.";
+        return nil;
+    }
     z_stream strm;
     memset(&strm, 0, sizeof(strm));
     strm.next_in = (Bytef *)src.bytes;
@@ -439,7 +448,14 @@ static NSData *LCToolsDecompressGzip(NSData *src, NSString **errOut) {
             return nil;
         }
         size_t have = sizeof(chunk) - strm.avail_out;
-        if (have > 0) [out appendBytes:chunk length:have];
+        if (have > 0) {
+            if (out.length + have > kLCToolsMaxDecompressedBytes) {
+                inflateEnd(&strm);
+                if (errOut) *errOut = @"Decompressed gzip data exceeds 256 MB safety limit.";
+                return nil;
+            }
+            [out appendBytes:chunk length:have];
+        }
     } while (ret != Z_STREAM_END);
 
     inflateEnd(&strm);
@@ -470,7 +486,14 @@ static NSData *LCToolsDecompressXZ(NSData *src, NSString **errOut) {
             return nil;
         }
         size_t have = sizeof(chunk) - strm.dst_size;
-        if (have > 0) [out appendBytes:chunk length:have];
+        if (have > 0) {
+            if (out.length + have > kLCToolsMaxDecompressedBytes) {
+                compression_stream_destroy(&strm);
+                if (errOut) *errOut = @"Decompressed XZ data exceeds 256 MB safety limit.";
+                return nil;
+            }
+            [out appendBytes:chunk length:have];
+        }
     } while (status == COMPRESSION_STATUS_OK);
 
     compression_stream_destroy(&strm);
@@ -502,8 +525,8 @@ static BOOL LCToolsExtractTarData(NSData *tarData, NSString *destDir, NSString *
         char typeflag = hdr[156];
         off += 512;
 
-        if (off + size > len) {
-            if (errOut) *errOut = @"Truncated tar entry data.";
+        if (size > len - off || size > kLCToolsMaxDecompressedBytes) {
+            if (errOut) *errOut = @"Truncated or oversized tar entry data.";
             return NO;
         }
 
@@ -541,8 +564,10 @@ static BOOL LCToolsExtractTarData(NSData *tarData, NSString *destDir, NSString *
             for (NSString *p in parts) {
                 if ([p isEqualToString:@".."]) { safe = NO; break; }
             }
-            if (safe) {
-                NSString *target = [destDir stringByAppendingPathComponent:entryName];
+            NSString *stdDest = [destDir stringByStandardizingPath];
+            NSString *stdDestPrefix = [stdDest hasSuffix:@"/"] ? stdDest : [stdDest stringByAppendingString:@"/"];
+            NSString *target = safe ? [[destDir stringByAppendingPathComponent:entryName] stringByStandardizingPath] : nil;
+            if (safe && target && ([target isEqualToString:stdDest] || [target hasPrefix:stdDestPrefix])) {
                 if (typeflag == '5') {
                     [fm createDirectoryAtPath:target withIntermediateDirectories:YES attributes:nil error:nil];
                 } else {
@@ -561,8 +586,9 @@ static BOOL LCToolsExtractTarData(NSData *tarData, NSString *destDir, NSString *
                 }
             }
         }
-        // Advance to next 512-byte boundary
-        size_t padded = (size_t)((size + 511) & ~511ULL);
+        // Advance to next 512-byte boundary (overflow-safe)
+        size_t padded = (size_t)((size + 511ULL) & ~511ULL);
+        if (padded > len - off) break;
         off += padded;
     }
     return YES;
@@ -595,7 +621,7 @@ static NSDictionary<NSString *, NSData *> *LCToolsParseArArchive(NSData *debData
         unsigned long long memberSize = strtoull(sizeBuf, NULL, 10);
         off += 60;
 
-        if (off + memberSize > len) {
+        if (memberSize > len - off) {
             if (errOut) *errOut = @"Truncated .deb archive member.";
             return nil;
         }
@@ -796,9 +822,10 @@ static int lctools_lzma1_decode(const uint8_t *src, size_t srcLen, uint8_t **out
     uint64_t unpackSize = 0;
     for (int i = 0; i < 8; i++) unpackSize |= ((uint64_t)src[5 + i] << (i * 8));
     int hasKnownSize = (unpackSize != UINT64_MAX);
-    if (hasKnownSize && unpackSize > (512ULL * 1024ULL * 1024ULL)) return -3; /* 512MB safety cap */
+    if (hasKnownSize && unpackSize > (256ULL * 1024ULL * 1024ULL)) return -3; /* 256MB safety cap */
 
-    size_t cap = hasKnownSize ? (size_t)unpackSize : (srcLen * 4 + 4096);
+    size_t softCap = (srcLen <= (32ULL * 1024ULL * 1024ULL)) ? (srcLen * 8 + 65536) : (256ULL * 1024ULL * 1024ULL);
+    size_t cap = hasKnownSize ? ((size_t)unpackSize < softCap ? (size_t)unpackSize : softCap) : softCap;
     if (cap == 0) {
         *outBuf = (uint8_t *)malloc(1);
         *outLen = 0;
@@ -858,8 +885,10 @@ static int lctools_lzma1_decode(const uint8_t *src, size_t srcLen, uint8_t **out
                 ? lzma_lit_normal(&rd, probs)
                 : lzma_lit_matched(&rd, probs, (pos >= (size_t)rep0 + 1) ? out[pos - rep0 - 1] : 0);
             if (pos >= cap) {
-                if (hasKnownSize || cap >= 512ULL * 1024ULL * 1024ULL) { err = -6; break; }
+                if (cap >= 256ULL * 1024ULL * 1024ULL) { err = -6; break; }
                 size_t newCap = cap * 2;
+                if (newCap > 256ULL * 1024ULL * 1024ULL) newCap = 256ULL * 1024ULL * 1024ULL;
+                if (hasKnownSize && newCap > (size_t)unpackSize) newCap = (size_t)unpackSize;
                 uint8_t *tmp = (uint8_t *)realloc(out, newCap);
                 if (!tmp) { err = -4; break; }
                 out = tmp;
@@ -923,11 +952,14 @@ static int lctools_lzma1_decode(const uint8_t *src, size_t srcLen, uint8_t **out
             }
 
             if ((size_t)rep0 + 1 > pos) { err = -7; break; }
-            if (pos + len > cap) {
-                if (hasKnownSize) { err = -6; break; }
-                size_t newCap = cap;
-                while (newCap < pos + len) newCap *= 2;
-                if (newCap > 512ULL * 1024ULL * 1024ULL) { err = -3; break; }
+            if (len > cap - pos) {
+                size_t need = pos + len;
+                if (need > 256ULL * 1024ULL * 1024ULL) { err = -3; break; }
+                if (hasKnownSize && need > (size_t)unpackSize) { err = -6; break; }
+                size_t newCap = cap ? cap : 4096;
+                while (newCap < need) newCap *= 2;
+                if (newCap > 256ULL * 1024ULL * 1024ULL) newCap = 256ULL * 1024ULL * 1024ULL;
+                if (hasKnownSize && newCap > (size_t)unpackSize) newCap = (size_t)unpackSize;
                 uint8_t *tmp = (uint8_t *)realloc(out, newCap);
                 if (!tmp) { err = -4; break; }
                 out = tmp;
@@ -2039,9 +2071,8 @@ static NSArray<NSString *> *LCToolsExistingTweakFolders(void) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 3) {
-        return @"Imports .deb packages (skips filter plists, normalizes PreferenceLoader entries, patches Mach-O headers, and tries host auto-signing). You choose global or per-app folder on import.";
-    }
+    (void)tableView;
+    (void)section;
     return nil;
 }
 
@@ -2189,17 +2220,22 @@ static NSArray<NSString *> *LCToolsExistingTweakFolders(void) {
         return;
     }
 
-    NSInteger patchedCount = 0;
-    NSString *patchLog = LCToolsPatchMachOFile(dest, &patchedCount);
-    NSString *signDiag = nil;
-    BOOL signedOK = LCToolsTryAutoSignURL([NSURL fileURLWithPath:dest], &signDiag);
-    NSString *signNote = signedOK
-        ? @"Auto-signed via host LiveContainer."
-        : [NSString stringWithFormat:@"Tap Sign in LiveContainer (%@).", signDiag ?: @"manual sign needed"];
-    NSString *msg = [NSString stringWithFormat:@"Saved to %@/%@\n\n%@\n%@",
-                     _pendingImportDestDir.lastPathComponent, name, patchLog, signNote];
-    [self showAlert:(patchedCount > 0 ? @"Imported & Patched" : @"Imported") message:msg];
-    [self refreshAll];
+    NSString *destDirName = _pendingImportDestDir.lastPathComponent;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSInteger patchedCount = 0;
+        NSString *patchLog = LCToolsPatchMachOFile(dest, &patchedCount);
+        NSString *signDiag = nil;
+        BOOL signedOK = LCToolsTryAutoSignURL([NSURL fileURLWithPath:dest], &signDiag);
+        NSString *signNote = signedOK
+            ? @"Auto-signed via host LiveContainer."
+            : [NSString stringWithFormat:@"Tap Sign in LiveContainer (%@).", signDiag ?: @"manual sign needed"];
+        NSString *msg = [NSString stringWithFormat:@"Saved to %@/%@\n\n%@\n%@",
+                         destDirName, name, patchLog, signNote];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self showAlert:(patchedCount > 0 ? @"Imported & Patched" : @"Imported") message:msg];
+            [self refreshAll];
+        });
+    });
 }
 
 - (void)handleDebImportAtURL:(NSURL *)debURL {
@@ -2337,7 +2373,9 @@ static NSArray<NSString *> *LCToolsExistingTweakFolders(void) {
         [prompt addAction:[UIAlertAction actionWithTitle:@"Install" style:UIAlertActionStyleDefault handler:^(UIAlertAction *ok) {
             NSString *raw = LCToolsTrimString(prompt.textFields.firstObject.text ?: @"");
             NSString *clean = [raw stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
-            if (clean.length == 0) {
+            clean = [clean stringByReplacingOccurrencesOfString:@"\\" withString:@"_"];
+            while ([clean hasPrefix:@"."]) clean = [clean substringFromIndex:1];
+            if (clean.length == 0 || [clean isEqualToString:@"."] || [clean isEqualToString:@".."]) {
                 [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
                 return;
             }

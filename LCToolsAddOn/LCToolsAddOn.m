@@ -556,18 +556,18 @@ static BOOL LCToolsExtractTarData(NSData *tarData, NSString *destDir, NSString *
                 gnuLongName = [str stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\0\r\n"]];
             }
         } else if (typeflag == '0' || typeflag == '\0' || typeflag == '5') {
-            // Normalize relative path and guard against traversal
-            while ([entryName hasPrefix:@"./"]) entryName = [entryName substringFromIndex:2];
-            while ([entryName hasPrefix:@"/"]) entryName = [entryName substringFromIndex:1];
-            NSArray<NSString *> *parts = entryName.pathComponents;
-            BOOL safe = (entryName.length > 0);
-            for (NSString *p in parts) {
-                if ([p isEqualToString:@".."]) { safe = NO; break; }
+            // Build strictly relative path components (avoids /private/var vs /var mismatch from stringByStandardizingPath on iOS)
+            NSMutableArray<NSString *> *cleanParts = [NSMutableArray array];
+            BOOL safe = YES;
+            for (NSString *p in entryName.pathComponents) {
+                if (p.length == 0 || [p isEqualToString:@"/"] || [p isEqualToString:@"."]) continue;
+                if ([p isEqualToString:@".."] || [p containsString:@"\\"]) { safe = NO; break; }
+                [cleanParts addObject:p];
             }
-            NSString *stdDest = [destDir stringByStandardizingPath];
-            NSString *stdDestPrefix = [stdDest hasSuffix:@"/"] ? stdDest : [stdDest stringByAppendingString:@"/"];
-            NSString *target = safe ? [[destDir stringByAppendingPathComponent:entryName] stringByStandardizingPath] : nil;
-            if (safe && target && ([target isEqualToString:stdDest] || [target hasPrefix:stdDestPrefix])) {
+            NSString *relPath = (safe && cleanParts.count > 0) ? [cleanParts componentsJoinedByString:@"/"] : nil;
+            NSString *destPrefix = [destDir hasSuffix:@"/"] ? destDir : [destDir stringByAppendingString:@"/"];
+            NSString *target = relPath ? [destDir stringByAppendingPathComponent:relPath] : nil;
+            if (safe && target && [target hasPrefix:destPrefix]) {
                 if (typeflag == '5') {
                     [fm createDirectoryAtPath:target withIntermediateDirectories:YES attributes:nil error:nil];
                 } else {

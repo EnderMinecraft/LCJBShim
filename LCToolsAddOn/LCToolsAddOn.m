@@ -1121,6 +1121,14 @@ static NSDictionary<NSString *, id> *LCToolsInspectExtractedDeb(NSString *extrac
         @"Library/Application Support",
         @"var/jb/Library/Application Support"
     ]);
+    NSString *usrLibDir = LCToolsFindExistingSubdir(extractDir, @[
+        @"usr/lib",
+        @"var/jb/usr/lib"
+    ]);
+    NSString *frameworksDir = LCToolsFindExistingSubdir(extractDir, @[
+        @"Library/Frameworks",
+        @"var/jb/Library/Frameworks"
+    ]);
 
     NSMutableArray<NSString *> *dylibs = [NSMutableArray array];
     NSMutableOrderedSet<NSString *> *filterBundles = [NSMutableOrderedSet orderedSet];
@@ -1175,8 +1183,36 @@ static NSDictionary<NSString *, id> *LCToolsInspectExtractedDeb(NSString *extrac
         }
     }
 
+    NSMutableArray<NSString *> *libDylibs = [NSMutableArray array];
+    if (usrLibDir) {
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:usrLibDir error:nil] ?: @[];
+        for (NSString *name in items) {
+            NSString *full = [usrLibDir stringByAppendingPathComponent:name];
+            BOOL isDir = NO;
+            if ([fm fileExistsAtPath:full isDirectory:&isDir] && !isDir &&
+                [name.pathExtension.lowercaseString isEqualToString:@"dylib"]) {
+                [libDylibs addObject:full];
+            }
+        }
+    }
+
+    NSMutableArray<NSString *> *frameworks = [NSMutableArray array];
+    if (frameworksDir) {
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:frameworksDir error:nil] ?: @[];
+        for (NSString *name in items) {
+            NSString *full = [frameworksDir stringByAppendingPathComponent:name];
+            BOOL isDir = NO;
+            if ([fm fileExistsAtPath:full isDirectory:&isDir] && isDir &&
+                [name.pathExtension.lowercaseString isEqualToString:@"framework"]) {
+                [frameworks addObject:full];
+            }
+        }
+    }
+
     return @{
         @"dylibs": dylibs,
+        @"libDylibs": libDylibs,
+        @"frameworks": frameworks,
         @"prefBundles": prefBundles,
         @"prefLoaderPlists": prefLoaderPlists,
         @"appSupportItems": appSupportItems,
@@ -1228,11 +1264,14 @@ static NSString *LCToolsNormalizePrefLoaderPlist(NSString *plistPath, NSString *
 static NSString *LCToolsInstallExtractedDeb(NSDictionary<NSString *, id> *info, NSString *targetFolderPath) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *rootFS = LCToolsRootFSPath();
-    if (!targetFolderPath || !rootFS) return @"LiveContainer Tweaks path is unavailable.";
-
-    [fm createDirectoryAtPath:targetFolderPath withIntermediateDirectories:YES attributes:nil error:nil];
+    if (!rootFS) return @"LiveContainer Tweaks path is unavailable.";
+    if (targetFolderPath) {
+        [fm createDirectoryAtPath:targetFolderPath withIntermediateDirectories:YES attributes:nil error:nil];
+    }
 
     NSArray<NSString *> *dylibs = info[@"dylibs"] ?: @[];
+    NSArray<NSString *> *libDylibs = info[@"libDylibs"] ?: @[];
+    NSArray<NSString *> *frameworks = info[@"frameworks"] ?: @[];
     NSArray<NSString *> *prefBundles = info[@"prefBundles"] ?: @[];
     NSArray<NSString *> *prefLoaderPlists = info[@"prefLoaderPlists"] ?: @[];
     NSArray<NSString *> *appSupportItems = info[@"appSupportItems"] ?: @[];
@@ -1241,12 +1280,14 @@ static NSString *LCToolsInstallExtractedDeb(NSDictionary<NSString *, id> *info, 
     NSMutableArray<NSURL *> *urlsToSign = [NSMutableArray array];
     NSInteger totalPatches = 0;
     NSInteger installedDylibs = 0;
+    NSInteger installedLibs = 0;
+    NSInteger installedFrameworks = 0;
     NSInteger installedBundles = 0;
     NSInteger installedLoaders = 0;
     NSMutableArray<NSString *> *normalizedLoaders = [NSMutableArray array];
 
-    // 1. Install & patch .dylibs (skip filter .plist files!)
-    for (NSString *src in dylibs) {
+    // 1. Install & patch tweak .dylibs (skip filter .plist files!)
+    for (NSString *src in (targetFolderPath ? dylibs : @[])) {
         NSString *dst = [targetFolderPath stringByAppendingPathComponent:src.lastPathComponent];
         [fm removeItemAtPath:dst error:nil];
         if ([fm copyItemAtPath:src toPath:dst error:nil]) {
@@ -1308,6 +1349,46 @@ static NSString *LCToolsInstallExtractedDeb(NSDictionary<NSString *, id> *info, 
         }
     }
 
+    // 4b. Install shared library .dylibs -> RootFS/usr/lib/ (rootful /usr/lib)
+    if (libDylibs.count > 0) {
+        NSString *destUsrLib = [rootFS stringByAppendingPathComponent:@"usr/lib"];
+        [fm createDirectoryAtPath:destUsrLib withIntermediateDirectories:YES attributes:nil error:nil];
+        for (NSString *src in libDylibs) {
+            NSString *dst = [destUsrLib stringByAppendingPathComponent:src.lastPathComponent];
+            [fm removeItemAtPath:dst error:nil];
+            if ([fm copyItemAtPath:src toPath:dst error:nil]) {
+                installedLibs++;
+                NSInteger pCount = 0;
+                LCToolsPatchMachOFile(dst, &pCount);
+                totalPatches += pCount;
+                [urlsToSign addObject:[NSURL fileURLWithPath:dst]];
+            }
+        }
+    }
+
+    // 4c. Install frameworks -> RootFS/Library/Frameworks/ (rootful /Library/Frameworks)
+    if (frameworks.count > 0) {
+        NSString *destFwDir = [rootFS stringByAppendingPathComponent:@"Library/Frameworks"];
+        [fm createDirectoryAtPath:destFwDir withIntermediateDirectories:YES attributes:nil error:nil];
+        for (NSString *srcFw in frameworks) {
+            NSString *fwName = srcFw.lastPathComponent;
+            NSString *dstFw = [destFwDir stringByAppendingPathComponent:fwName];
+            [fm removeItemAtPath:dstFw error:nil];
+            if ([fm copyItemAtPath:srcFw toPath:dstFw error:nil]) {
+                installedFrameworks++;
+                NSDictionary *fwInfo = [NSDictionary dictionaryWithContentsOfFile:[dstFw stringByAppendingPathComponent:@"Info.plist"]];
+                NSString *execName = [fwInfo[@"CFBundleExecutable"] isKindOfClass:NSString.class] ? fwInfo[@"CFBundleExecutable"] : fwName.stringByDeletingPathExtension;
+                NSString *execPath = [dstFw stringByAppendingPathComponent:execName];
+                if ([fm fileExistsAtPath:execPath]) {
+                    NSInteger pCount = 0;
+                    LCToolsPatchMachOFile(execPath, &pCount);
+                    totalPatches += pCount;
+                    [urlsToSign addObject:[NSURL fileURLWithPath:execPath]];
+                }
+            }
+        }
+    }
+
     // 5. Try host auto-signing via LCUtils
     NSInteger signedCount = 0;
     NSString *signDiag = nil;
@@ -1321,21 +1402,36 @@ static NSString *LCToolsInstallExtractedDeb(NSDictionary<NSString *, id> *info, 
     }
 
     NSMutableString *msg = [NSMutableString string];
-    [msg appendFormat:@"Folder: Tweaks/%@\n", targetFolderPath.lastPathComponent];
-    [msg appendFormat:@"Dylibs installed: %ld\n", (long)installedDylibs];
-    [msg appendFormat:@"Preference bundles: %ld\n", (long)installedBundles];
-    [msg appendFormat:@"PreferenceLoader plists: %ld\n", (long)installedLoaders];
+    if (installedDylibs > 0 && targetFolderPath) {
+        [msg appendFormat:@"Tweak folder: Tweaks/%@\n", targetFolderPath.lastPathComponent];
+        [msg appendFormat:@"Tweak dylibs: %ld\n", (long)installedDylibs];
+    }
+    if (installedLibs > 0) {
+        [msg appendFormat:@"Libraries (RootFS/usr/lib): %ld\n", (long)installedLibs];
+    }
+    if (installedFrameworks > 0) {
+        [msg appendFormat:@"Frameworks (RootFS/Library/Frameworks): %ld\n", (long)installedFrameworks];
+    }
+    if (installedBundles > 0) {
+        [msg appendFormat:@"Preference bundles: %ld\n", (long)installedBundles];
+    }
+    if (installedLoaders > 0) {
+        [msg appendFormat:@"PreferenceLoader plists: %ld\n", (long)installedLoaders];
+    }
     if (normalizedLoaders.count > 0) {
         [msg appendFormat:@"Normalized entries: %@\n", [normalizedLoaders componentsJoinedByString:@", "]];
     }
-    [msg appendFormat:@"Filter plists skipped: %ld\n", (long)skippedFilters];
+    if (skippedFilters > 0) {
+        [msg appendFormat:@"Filter plists skipped: %ld\n", (long)skippedFilters];
+    }
     [msg appendFormat:@"Mach-O patches applied: %ld\n", (long)totalPatches];
     if (urlsToSign.count > 0) {
         if (signedCount == (NSInteger)urlsToSign.count) {
             [msg appendFormat:@"Signing: Auto-signed %ld/%ld binaries.", (long)signedCount, (long)urlsToSign.count];
+        } else if (signDiag && [signDiag containsString:@"Unrecognized"]) {
+            [msg appendFormat:@"Signing: %ld/%ld auto-signed.\n%@", (long)signedCount, (long)urlsToSign.count, signDiag];
         } else {
-            [msg appendFormat:@"Signing: %ld/%ld auto-signed.\nTap Sign in LiveContainer (%@).",
-             (long)signedCount, (long)urlsToSign.count, signDiag ?: @"manual sign needed"];
+            [msg appendFormat:@"Signing: Tap Sign in LiveContainer's Tweaks tab for the %ld installed binaries.", (long)urlsToSign.count];
         }
     }
     return msg;
@@ -2288,19 +2384,35 @@ static NSArray<NSString *> *LCToolsExistingTweakFolders(void) {
 
 - (void)promptFolderAndInstallDeb:(NSString *)debName info:(NSDictionary<NSString *, id> *)info tempDir:(NSString *)tmpDir {
     NSArray<NSString *> *dylibs = info[@"dylibs"] ?: @[];
+    NSArray<NSString *> *libDylibs = info[@"libDylibs"] ?: @[];
+    NSArray<NSString *> *frameworks = info[@"frameworks"] ?: @[];
     NSArray<NSString *> *prefBundles = info[@"prefBundles"] ?: @[];
     NSArray<NSString *> *filterBundles = info[@"filterBundles"] ?: @[];
     NSInteger skippedFilters = [info[@"filterPlistCount"] integerValue];
 
-    if (dylibs.count == 0 && prefBundles.count == 0) {
+    if (dylibs.count == 0 && libDylibs.count == 0 && frameworks.count == 0 && prefBundles.count == 0) {
         [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
-        [self showAlert:@"Nothing to Install" message:@"No tweak .dylib or .bundle files were found inside this .deb package."];
+        [self showAlert:@"Nothing to Install" message:@"No tweak .dylib, library, .framework, or .bundle files were found inside this .deb package."];
+        return;
+    }
+
+    // RootFS-only package (libraries / frameworks / pref bundles without tweak dylibs): install directly to RootFS
+    if (dylibs.count == 0) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *summary = LCToolsInstallExtractedDeb(info, nil);
+            [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self showAlert:@"Import Complete" message:summary];
+                [self refreshAll];
+            });
+        });
         return;
     }
 
     NSString *title = [NSString stringWithFormat:@"Install %@", debName];
-    NSString *hint = [NSString stringWithFormat:@"%lu dylib(s), %lu pref bundle(s) • %ld filter plist(s) will be skipped",
-                      (unsigned long)dylibs.count, (unsigned long)prefBundles.count, (long)skippedFilters];
+    NSString *hint = [NSString stringWithFormat:@"%lu tweak(s), %lu lib(s), %lu fw(s), %lu bundle(s) • %ld filter(s) skipped",
+                      (unsigned long)dylibs.count, (unsigned long)libDylibs.count,
+                      (unsigned long)frameworks.count, (unsigned long)prefBundles.count, (long)skippedFilters];
     if (filterBundles.count > 0) {
         hint = [hint stringByAppendingFormat:@"\nTargets: %@", [filterBundles componentsJoinedByString:@", "]];
     }

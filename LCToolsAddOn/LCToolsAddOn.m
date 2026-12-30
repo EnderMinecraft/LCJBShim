@@ -606,6 +606,365 @@ static NSDictionary<NSString *, NSData *> *LCToolsParseArArchive(NSData *debData
     return members;
 }
 
+
+/* Minimal self-contained LZMA1 (.lzma / FORMAT_ALONE) decoder.
+ * Handles both known uncompressed size and unknown size (UINT64_MAX) with EOS marker.
+ */
+
+#define LZMA_NUM_TOP_BITS 24
+#define LZMA_TOP_VALUE ((uint32_t)1 << LZMA_NUM_TOP_BITS)
+#define LZMA_NUM_BIT_MODEL_TOTAL_BITS 11
+#define LZMA_BIT_MODEL_TOTAL (1 << LZMA_NUM_BIT_MODEL_TOTAL_BITS)
+#define LZMA_NUM_MOVE_BITS 5
+#define LZMA_PROB_INIT (LZMA_BIT_MODEL_TOTAL >> 1)
+
+#define LZMA_NUM_STATES 12
+#define LZMA_NUM_POS_BITS_MAX 4
+#define LZMA_NUM_POS_STATES_MAX (1 << LZMA_NUM_POS_BITS_MAX)
+#define LZMA_NUM_LEN_TO_POS_STATES 4
+#define LZMA_NUM_ALIGN_BITS 4
+#define LZMA_ALIGN_TABLE_SIZE (1 << LZMA_NUM_ALIGN_BITS)
+#define LZMA_MATCH_MIN_LEN 2
+
+#define LZMA_START_POS_MODEL_INDEX 4
+#define LZMA_END_POS_MODEL_INDEX 14
+#define LZMA_NUM_FULL_DISTANCES (1 << (LZMA_END_POS_MODEL_INDEX >> 1))
+
+typedef uint16_t lzma_prob_t;
+
+typedef struct {
+    const uint8_t *buf;
+    size_t size;
+    size_t pos;
+    uint32_t range;
+    uint32_t code;
+    int corrupt;
+} lzma_rd_t;
+
+static inline uint8_t lzma_rd_byte(lzma_rd_t *rd) {
+    if (rd->pos < rd->size) return rd->buf[rd->pos++];
+    rd->corrupt = 1;
+    return 0;
+}
+
+static inline void lzma_rd_init(lzma_rd_t *rd, const uint8_t *buf, size_t size) {
+    rd->buf = buf;
+    rd->size = size;
+    rd->pos = 0;
+    rd->range = 0xFFFFFFFFu;
+    rd->code = 0;
+    rd->corrupt = 0;
+    lzma_rd_byte(rd); /* leading zero byte in LZMA stream */
+    for (int i = 0; i < 4; i++) {
+        rd->code = (rd->code << 8) | lzma_rd_byte(rd);
+    }
+}
+
+static inline void lzma_rd_norm(lzma_rd_t *rd) {
+    if (rd->range < LZMA_TOP_VALUE) {
+        rd->range <<= 8;
+        rd->code = (rd->code << 8) | lzma_rd_byte(rd);
+    }
+}
+
+static inline int lzma_rd_bit(lzma_rd_t *rd, lzma_prob_t *prob) {
+    uint32_t p = *prob;
+    uint32_t bound = (rd->range >> LZMA_NUM_BIT_MODEL_TOTAL_BITS) * p;
+    if (rd->code < bound) {
+        rd->range = bound;
+        *prob = (lzma_prob_t)(p + ((LZMA_BIT_MODEL_TOTAL - p) >> LZMA_NUM_MOVE_BITS));
+        lzma_rd_norm(rd);
+        return 0;
+    } else {
+        rd->range -= bound;
+        rd->code -= bound;
+        *prob = (lzma_prob_t)(p - (p >> LZMA_NUM_MOVE_BITS));
+        lzma_rd_norm(rd);
+        return 1;
+    }
+}
+
+static inline uint32_t lzma_rd_direct(lzma_rd_t *rd, int numBits) {
+    uint32_t res = 0;
+    for (int i = 0; i < numBits; i++) {
+        rd->range >>= 1;
+        rd->code -= rd->range;
+        uint32_t t = 0u - (rd->code >> 31);
+        rd->code += rd->range & t;
+        res = (res << 1) | (t + 1u);
+        lzma_rd_norm(rd);
+    }
+    return res;
+}
+
+static uint32_t lzma_bittree_dec(lzma_rd_t *rd, lzma_prob_t *probs, int numBits) {
+    uint32_t m = 1;
+    for (int i = 0; i < numBits; i++) {
+        m = (m << 1) | (uint32_t)lzma_rd_bit(rd, &probs[m]);
+    }
+    return m - ((uint32_t)1 << numBits);
+}
+
+static uint32_t lzma_bittree_rev_dec(lzma_rd_t *rd, lzma_prob_t *probs, int numBits) {
+    uint32_t m = 1, sym = 0;
+    for (int i = 0; i < numBits; i++) {
+        int bit = lzma_rd_bit(rd, &probs[m]);
+        m = (m << 1) | (uint32_t)bit;
+        sym |= ((uint32_t)bit << i);
+    }
+    return sym;
+}
+
+typedef struct {
+    lzma_prob_t choice;
+    lzma_prob_t choice2;
+    lzma_prob_t low[LZMA_NUM_POS_STATES_MAX][8];
+    lzma_prob_t mid[LZMA_NUM_POS_STATES_MAX][8];
+    lzma_prob_t high[256];
+} lzma_len_dec_t;
+
+static void lzma_len_init(lzma_len_dec_t *ld) {
+    ld->choice = LZMA_PROB_INIT;
+    ld->choice2 = LZMA_PROB_INIT;
+    for (int p = 0; p < LZMA_NUM_POS_STATES_MAX; p++) {
+        for (int i = 0; i < 8; i++) {
+            ld->low[p][i] = LZMA_PROB_INIT;
+            ld->mid[p][i] = LZMA_PROB_INIT;
+        }
+    }
+    for (int i = 0; i < 256; i++) ld->high[i] = LZMA_PROB_INIT;
+}
+
+static uint32_t lzma_len_decode(lzma_len_dec_t *ld, lzma_rd_t *rd, int posState) {
+    if (lzma_rd_bit(rd, &ld->choice) == 0) {
+        return lzma_bittree_dec(rd, ld->low[posState], 3);
+    }
+    if (lzma_rd_bit(rd, &ld->choice2) == 0) {
+        return 8u + lzma_bittree_dec(rd, ld->mid[posState], 3);
+    }
+    return 16u + lzma_bittree_dec(rd, ld->high, 8);
+}
+
+static uint8_t lzma_lit_normal(lzma_rd_t *rd, lzma_prob_t *probs) {
+    uint32_t sym = 1;
+    do {
+        sym = (sym << 1) | (uint32_t)lzma_rd_bit(rd, &probs[sym]);
+    } while (sym < 0x100);
+    return (uint8_t)sym;
+}
+
+static uint8_t lzma_lit_matched(lzma_rd_t *rd, lzma_prob_t *probs, uint8_t matchByte) {
+    uint32_t sym = 1;
+    uint32_t mb = matchByte;
+    do {
+        mb <<= 1;
+        uint32_t matchBit = mb & 0x100;
+        uint32_t bit = (uint32_t)lzma_rd_bit(rd, &probs[0x100 + matchBit + sym]);
+        sym = (sym << 1) | bit;
+        if (matchBit != (bit << 8)) {
+            while (sym < 0x100) {
+                sym = (sym << 1) | (uint32_t)lzma_rd_bit(rd, &probs[sym]);
+            }
+            break;
+        }
+    } while (sym < 0x100);
+    return (uint8_t)sym;
+}
+
+static int lzma_state_lit(int s) { return s < 4 ? 0 : (s < 10 ? s - 3 : s - 6); }
+static int lzma_state_match(int s) { return s < 7 ? 7 : 10; }
+static int lzma_state_rep(int s) { return s < 7 ? 8 : 11; }
+static int lzma_state_short_rep(int s) { return s < 7 ? 9 : 11; }
+
+/* Returns 0 on success, non-zero error code on failure. Caller must free(*outBuf). */
+static int lctools_lzma1_decode(const uint8_t *src, size_t srcLen, uint8_t **outBuf, size_t *outLen) {
+    if (!src || srcLen < 13 || !outBuf || !outLen) return -1;
+    *outBuf = NULL;
+    *outLen = 0;
+
+    uint8_t d = src[0];
+    if (d >= (9 * 5 * 5)) return -2;
+    int lc = d % 9;
+    d /= 9;
+    int lp = d % 5;
+    int pb = d / 5;
+    if (lc + lp > 12) return -2;
+
+    uint32_t dictSize = (uint32_t)src[1] | ((uint32_t)src[2] << 8) | ((uint32_t)src[3] << 16) | ((uint32_t)src[4] << 24);
+    if (dictSize < 4096) dictSize = 4096;
+
+    uint64_t unpackSize = 0;
+    for (int i = 0; i < 8; i++) unpackSize |= ((uint64_t)src[5 + i] << (i * 8));
+    int hasKnownSize = (unpackSize != UINT64_MAX);
+    if (hasKnownSize && unpackSize > (512ULL * 1024ULL * 1024ULL)) return -3; /* 512MB safety cap */
+
+    size_t cap = hasKnownSize ? (size_t)unpackSize : (srcLen * 4 + 4096);
+    if (cap == 0) {
+        *outBuf = (uint8_t *)malloc(1);
+        *outLen = 0;
+        return *outBuf ? 0 : -4;
+    }
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (!out) return -4;
+
+    size_t litSize = (size_t)0x300 << (lc + lp);
+    lzma_prob_t *litProbs = (lzma_prob_t *)malloc(litSize * sizeof(lzma_prob_t));
+    if (!litProbs) { free(out); return -4; }
+    for (size_t i = 0; i < litSize; i++) litProbs[i] = LZMA_PROB_INIT;
+
+    lzma_prob_t isMatch[LZMA_NUM_STATES][LZMA_NUM_POS_STATES_MAX];
+    lzma_prob_t isRep[LZMA_NUM_STATES];
+    lzma_prob_t isRepG0[LZMA_NUM_STATES];
+    lzma_prob_t isRepG1[LZMA_NUM_STATES];
+    lzma_prob_t isRepG2[LZMA_NUM_STATES];
+    lzma_prob_t isRep0Long[LZMA_NUM_STATES][LZMA_NUM_POS_STATES_MAX];
+    lzma_prob_t posSlot[LZMA_NUM_LEN_TO_POS_STATES][64];
+    lzma_prob_t posDecoders[1 + LZMA_NUM_FULL_DISTANCES - LZMA_END_POS_MODEL_INDEX];
+    lzma_prob_t alignDecoders[LZMA_ALIGN_TABLE_SIZE];
+
+    for (int s = 0; s < LZMA_NUM_STATES; s++) {
+        isRep[s] = isRepG0[s] = isRepG1[s] = isRepG2[s] = LZMA_PROB_INIT;
+        for (int p = 0; p < LZMA_NUM_POS_STATES_MAX; p++) {
+            isMatch[s][p] = isRep0Long[s][p] = LZMA_PROB_INIT;
+        }
+    }
+    for (int l = 0; l < LZMA_NUM_LEN_TO_POS_STATES; l++)
+        for (int i = 0; i < 64; i++) posSlot[l][i] = LZMA_PROB_INIT;
+    for (int i = 0; i < (int)(sizeof(posDecoders) / sizeof(posDecoders[0])); i++) posDecoders[i] = LZMA_PROB_INIT;
+    for (int i = 0; i < LZMA_ALIGN_TABLE_SIZE; i++) alignDecoders[i] = LZMA_PROB_INIT;
+
+    lzma_len_dec_t lenDec, repLenDec;
+    lzma_len_init(&lenDec);
+    lzma_len_init(&repLenDec);
+
+    lzma_rd_t rd;
+    lzma_rd_init(&rd, src + 13, srcLen - 13);
+
+    int state = 0;
+    uint32_t rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0;
+    uint32_t posMask = (1u << pb) - 1u;
+    uint32_t lpMask = (1u << lp) - 1u;
+    size_t pos = 0;
+    int err = 0;
+
+    while (!hasKnownSize || pos < (size_t)unpackSize) {
+        if (rd.corrupt) { err = -5; break; }
+        int posState = (int)(pos & posMask);
+        if (lzma_rd_bit(&rd, &isMatch[state][posState]) == 0) {
+            uint8_t prevByte = (pos > 0) ? out[pos - 1] : 0;
+            size_t litIdx = (size_t)(((pos & lpMask) << lc) + (prevByte >> (8 - lc))) * 0x300;
+            lzma_prob_t *probs = &litProbs[litIdx];
+            uint8_t b = (state < 7)
+                ? lzma_lit_normal(&rd, probs)
+                : lzma_lit_matched(&rd, probs, (pos >= (size_t)rep0 + 1) ? out[pos - rep0 - 1] : 0);
+            if (pos >= cap) {
+                if (hasKnownSize || cap >= 512ULL * 1024ULL * 1024ULL) { err = -6; break; }
+                size_t newCap = cap * 2;
+                uint8_t *tmp = (uint8_t *)realloc(out, newCap);
+                if (!tmp) { err = -4; break; }
+                out = tmp;
+                cap = newCap;
+            }
+            out[pos++] = b;
+            state = lzma_state_lit(state);
+        } else {
+            uint32_t len = 0;
+            if (lzma_rd_bit(&rd, &isRep[state]) != 0) {
+                if (lzma_rd_bit(&rd, &isRepG0[state]) == 0) {
+                    if (lzma_rd_bit(&rd, &isRep0Long[state][posState]) == 0) {
+                        state = lzma_state_short_rep(state);
+                        len = 1;
+                    }
+                } else {
+                    uint32_t dist;
+                    if (lzma_rd_bit(&rd, &isRepG1[state]) == 0) {
+                        dist = rep1;
+                    } else {
+                        if (lzma_rd_bit(&rd, &isRepG2[state]) == 0) {
+                            dist = rep2;
+                        } else {
+                            dist = rep3;
+                            rep3 = rep2;
+                        }
+                        rep2 = rep1;
+                    }
+                    rep1 = rep0;
+                    rep0 = dist;
+                }
+                if (len == 0) {
+                    len = lzma_len_decode(&repLenDec, &rd, posState) + LZMA_MATCH_MIN_LEN;
+                    state = lzma_state_rep(state);
+                }
+            } else {
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = rep0;
+                len = lzma_len_decode(&lenDec, &rd, posState) + LZMA_MATCH_MIN_LEN;
+                state = lzma_state_match(state);
+                uint32_t lenToPos = (len - LZMA_MATCH_MIN_LEN < LZMA_NUM_LEN_TO_POS_STATES)
+                    ? (len - LZMA_MATCH_MIN_LEN) : (LZMA_NUM_LEN_TO_POS_STATES - 1);
+                uint32_t slot = lzma_bittree_dec(&rd, posSlot[lenToPos], 6);
+                if (slot >= LZMA_START_POS_MODEL_INDEX) {
+                    int numDirectBits = (int)((slot >> 1) - 1);
+                    rep0 = (2u | (slot & 1u)) << numDirectBits;
+                    if (slot < LZMA_END_POS_MODEL_INDEX) {
+                        rep0 += lzma_bittree_rev_dec(&rd, &posDecoders[rep0 - slot], numDirectBits);
+                    } else {
+                        rep0 += lzma_rd_direct(&rd, numDirectBits - LZMA_NUM_ALIGN_BITS) << LZMA_NUM_ALIGN_BITS;
+                        rep0 += lzma_bittree_rev_dec(&rd, alignDecoders, LZMA_NUM_ALIGN_BITS);
+                    }
+                } else {
+                    rep0 = slot;
+                }
+                if (rep0 == 0xFFFFFFFFu) {
+                    /* End-of-stream marker */
+                    break;
+                }
+            }
+
+            if ((size_t)rep0 + 1 > pos) { err = -7; break; }
+            if (pos + len > cap) {
+                if (hasKnownSize) { err = -6; break; }
+                size_t newCap = cap;
+                while (newCap < pos + len) newCap *= 2;
+                if (newCap > 512ULL * 1024ULL * 1024ULL) { err = -3; break; }
+                uint8_t *tmp = (uint8_t *)realloc(out, newCap);
+                if (!tmp) { err = -4; break; }
+                out = tmp;
+                cap = newCap;
+            }
+            for (uint32_t i = 0; i < len; i++) {
+                out[pos] = out[pos - rep0 - 1];
+                pos++;
+            }
+        }
+    }
+
+    free(litProbs);
+    if (err != 0) {
+        free(out);
+        return err;
+    }
+    *outBuf = out;
+    *outLen = pos;
+    return 0;
+}
+
+static NSData *LCToolsDecompressLZMA1(NSData *src, NSString **errOut) {
+    if (src.length < 13) {
+        if (errOut) *errOut = @"LZMA stream is too short.";
+        return nil;
+    }
+    uint8_t *outBuf = NULL;
+    size_t outLen = 0;
+    int rc = lctools_lzma1_decode((const uint8_t *)src.bytes, src.length, &outBuf, &outLen);
+    if (rc != 0) {
+        if (errOut) *errOut = [NSString stringWithFormat:@"LZMA1 decompression failed (code %d).", rc];
+        return nil;
+    }
+    return [NSData dataWithBytesNoCopy:outBuf length:outLen freeWhenDone:YES];
+}
+
 static NSData *LCToolsDecompressTarMember(NSString *memberName, NSData *data, NSString **errOut) {
     if ([memberName hasSuffix:@".tar"]) {
         return data;
@@ -613,8 +972,10 @@ static NSData *LCToolsDecompressTarMember(NSString *memberName, NSData *data, NS
         return LCToolsDecompressGzip(data, errOut);
     } else if ([memberName hasSuffix:@".tar.xz"]) {
         return LCToolsDecompressXZ(data, errOut);
+    } else if ([memberName hasSuffix:@".tar.lzma"]) {
+        return LCToolsDecompressLZMA1(data, errOut);
     } else {
-        if (errOut) *errOut = [NSString stringWithFormat:@"Unsupported archive compression: %@ (supported: .tar, .tar.gz, .tar.xz).", memberName];
+        if (errOut) *errOut = [NSString stringWithFormat:@"Unsupported archive compression: %@ (supported: .tar, .tar.gz, .tar.xz, .tar.lzma).", memberName];
         return nil;
     }
 }

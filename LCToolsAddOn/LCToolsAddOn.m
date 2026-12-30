@@ -1349,12 +1349,12 @@ static NSString *LCToolsInstallExtractedDeb(NSDictionary<NSString *, id> *info, 
         }
     }
 
-    // 4b. Install shared library .dylibs -> RootFS/usr/lib/ (rootful /usr/lib)
-    if (libDylibs.count > 0) {
-        NSString *destUsrLib = [rootFS stringByAppendingPathComponent:@"usr/lib"];
-        [fm createDirectoryAtPath:destUsrLib withIntermediateDirectories:YES attributes:nil error:nil];
+    // 4b. Install shared library .dylibs -> Tweaks/global/ (so LiveContainer detects, signs, and resolves @rpath)
+    NSString *globalDir = LCToolsGlobalTweaksPath();
+    if (libDylibs.count > 0 && globalDir) {
+        [fm createDirectoryAtPath:globalDir withIntermediateDirectories:YES attributes:nil error:nil];
         for (NSString *src in libDylibs) {
-            NSString *dst = [destUsrLib stringByAppendingPathComponent:src.lastPathComponent];
+            NSString *dst = [globalDir stringByAppendingPathComponent:src.lastPathComponent];
             [fm removeItemAtPath:dst error:nil];
             if ([fm copyItemAtPath:src toPath:dst error:nil]) {
                 installedLibs++;
@@ -1366,13 +1366,12 @@ static NSString *LCToolsInstallExtractedDeb(NSDictionary<NSString *, id> *info, 
         }
     }
 
-    // 4c. Install frameworks -> RootFS/Library/Frameworks/ (rootful /Library/Frameworks)
-    if (frameworks.count > 0) {
-        NSString *destFwDir = [rootFS stringByAppendingPathComponent:@"Library/Frameworks"];
-        [fm createDirectoryAtPath:destFwDir withIntermediateDirectories:YES attributes:nil error:nil];
+    // 4c. Install frameworks -> Tweaks/global/ (so LiveContainer detects, signs, and resolves @rpath)
+    if (frameworks.count > 0 && globalDir) {
+        [fm createDirectoryAtPath:globalDir withIntermediateDirectories:YES attributes:nil error:nil];
         for (NSString *srcFw in frameworks) {
             NSString *fwName = srcFw.lastPathComponent;
-            NSString *dstFw = [destFwDir stringByAppendingPathComponent:fwName];
+            NSString *dstFw = [globalDir stringByAppendingPathComponent:fwName];
             [fm removeItemAtPath:dstFw error:nil];
             if ([fm copyItemAtPath:srcFw toPath:dstFw error:nil]) {
                 installedFrameworks++;
@@ -1407,10 +1406,10 @@ static NSString *LCToolsInstallExtractedDeb(NSDictionary<NSString *, id> *info, 
         [msg appendFormat:@"Tweak dylibs: %ld\n", (long)installedDylibs];
     }
     if (installedLibs > 0) {
-        [msg appendFormat:@"Libraries (RootFS/usr/lib): %ld\n", (long)installedLibs];
+        [msg appendFormat:@"Libraries (Tweaks/global): %ld\n", (long)installedLibs];
     }
     if (installedFrameworks > 0) {
-        [msg appendFormat:@"Frameworks (RootFS/Library/Frameworks): %ld\n", (long)installedFrameworks];
+        [msg appendFormat:@"Frameworks (Tweaks/global): %ld\n", (long)installedFrameworks];
     }
     if (installedBundles > 0) {
         [msg appendFormat:@"Preference bundles: %ld\n", (long)installedBundles];

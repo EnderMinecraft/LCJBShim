@@ -1012,81 +1012,182 @@ static NSData *LCToolsDecompressTarMember(NSString *memberName, NSData *data, NS
     }
 }
 
-static BOOL LCToolsTryAutoSignURL(NSURL *targetURL, NSString **diagOut) {
+static BOOL LCToolsInvokeZSign(NSURL *targetURL, NSString **diagOut) {
     if (!targetURL) return NO;
-    Class lcUtils = NSClassFromString(@"LCUtils");
-    if (!lcUtils) {
-        if (diagOut) *diagOut = @"LCUtils class not found in host process.";
+
+    // 1. Dynamically load host LiveContainer's ZSign.dylib
+    Class zsigner = NSClassFromString(@"ZSigner");
+    if (!zsigner) {
+        NSString *fwPath = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"ZSign.dylib"];
+        void *handle = fwPath ? dlopen(fwPath.UTF8String, RTLD_GLOBAL | RTLD_LAZY) : NULL;
+        if (!handle) {
+            handle = dlopen("@executable_path/Frameworks/ZSign.dylib", RTLD_GLOBAL | RTLD_LAZY);
+        }
+        if (!handle) {
+            const char *dlerr = dlerror();
+            if (diagOut) *diagOut = [NSString stringWithFormat:@"ZSign.dylib unavailable (%s)", dlerr ?: "not found"];
+            return NO;
+        }
+        zsigner = NSClassFromString(@"ZSigner");
+    }
+    if (!zsigner) {
+        if (diagOut) *diagOut = @"ZSigner class not found after loading ZSign.dylib.";
         return NO;
     }
-    Class meta = object_getClass(lcUtils);
+
+    // 2. Locate host certificate (.p12), password, and embedded.mobileprovision
+    NSUserDefaults *std = NSUserDefaults.standardUserDefaults;
+    NSData *certData = [std dataForKey:@"LCCertificateData"];
+    NSString *certPass = [std stringForKey:@"LCCertificatePassword"] ?: @"";
+    if (!certData && [NSUserDefaults respondsToSelector:@selector(lcAppGroupPath)]) {
+        NSString *groupSuite = [std stringForKey:@"LCSelectedGroup"];
+        if (groupSuite.length > 0) {
+            NSUserDefaults *gDefaults = [[NSUserDefaults alloc] initWithSuiteName:groupSuite];
+            certData = [gDefaults dataForKey:@"LCCertificateData"];
+            if (!certPass.length) certPass = [gDefaults stringForKey:@"LCCertificatePassword"] ?: @"";
+        }
+    }
+    if (!certData || certData.length == 0) {
+        if (diagOut) *diagOut = @"No LCCertificateData in host defaults (import cert in LiveContainer Settings).";
+        return NO;
+    }
+
+    NSString *provPath = [NSBundle.mainBundle pathForResource:@"embedded" ofType:@"mobileprovision"];
+    if (!provPath || ![NSFileManager.defaultManager fileExistsAtPath:provPath]) {
+        NSString *docsProv = [LCToolsDocumentsPath() stringByAppendingPathComponent:@"embedded.mobileprovision"];
+        if ([NSFileManager.defaultManager fileExistsAtPath:docsProv]) provPath = docsProv;
+    }
+    if (!provPath) {
+        if (diagOut) *diagOut = @"embedded.mobileprovision not found in host app bundle.";
+        return NO;
+    }
+
+    // 3. Write temp p12 (removed immediately after signing)
+    NSString *tmpP12 = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"lctools_cert_%@.p12", NSUUID.UUID.UUIDString]];
+    if (![certData writeToFile:tmpP12 options:NSDataWritingAtomic error:nil]) {
+        if (diagOut) *diagOut = @"Failed to write temporary certificate file.";
+        return NO;
+    }
+
+    // 4. Discover ZSigner class method safely
+    Class meta = object_getClass(zsigner);
     unsigned int count = 0;
     Method *methods = class_copyMethodList(meta, &count);
-    NSMutableArray<NSString *> *foundSignSelectors = [NSMutableArray array];
-
+    NSMutableArray<NSString *> *signSels = [NSMutableArray array];
     SEL matchedSel = NULL;
     unsigned int matchedArgs = 0;
     for (unsigned int i = 0; i < count; i++) {
         SEL sel = method_getName(methods[i]);
-        NSString *selName = NSStringFromSelector(sel);
-        if ([selName rangeOfString:@"signTweak" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            [foundSignSelectors addObject:selName];
-            unsigned int nArgs = method_getNumberOfArguments(methods[i]); // includes self, _cmd
-            if (!matchedSel && ([selName isEqualToString:@"signTweaksWithTweakFolderUrl:forceSign:completionHandler:"] ||
-                                [selName isEqualToString:@"signTweaksAt:forceSign:completionHandler:"] ||
-                                [selName isEqualToString:@"signTweaksWithUrl:forceSign:completionHandler:"] ||
-                                [selName isEqualToString:@"signTweaks:forceSign:completionHandler:"] ||
-                                [selName isEqualToString:@"signTweaks:completionHandler:"])) {
+        NSString *name = NSStringFromSelector(sel);
+        if ([name rangeOfString:@"sign" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            [signSels addObject:name];
+            if (!matchedSel &&
+                ([name isEqualToString:@"signWithAppPath:prov:key:pass:completionHandler:"] ||
+                 [name isEqualToString:@"signWithAppPath:prov:key:pass:entitlements:completionHandler:"])) {
                 matchedSel = sel;
-                matchedArgs = nArgs;
+                matchedArgs = method_getNumberOfArguments(methods[i]);
             }
         }
     }
     if (methods) free(methods);
 
     if (!matchedSel) {
+        [NSFileManager.defaultManager removeItemAtPath:tmpP12 error:nil];
         if (diagOut) {
-            *diagOut = foundSignSelectors.count > 0
-                ? [NSString stringWithFormat:@"Unrecognized LCUtils selector(s): %@", [foundSignSelectors componentsJoinedByString:@", "]]
-                : @"No signTweaks selector exposed on LCUtils.";
+            *diagOut = signSels.count > 0
+                ? [NSString stringWithFormat:@"Unrecognized ZSigner selector(s): %@", [signSels componentsJoinedByString:@", "]]
+                : @"No sign selector found on ZSigner.";
         }
         return NO;
     }
 
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block BOOL signedOK = YES;
+    __block BOOL ok = NO;
     __block NSString *errText = nil;
-    void (^completion)(NSError * _Nullable) = ^(NSError * _Nullable err) {
-        if (err) {
-            signedOK = NO;
-            errText = err.localizedDescription;
-        }
+
+    // ZSigner completion signatures may be (BOOL, NSError*) or (NSError*)
+    void (^completionBoolErr)(BOOL, NSError *) = ^(BOOL success, NSError *err) {
+        ok = success && (err == nil);
+        if (err) errText = err.localizedDescription;
         dispatch_semaphore_signal(sem);
     };
 
-    if (matchedArgs == 5) {
-        // self, _cmd, NSURL *, BOOL, completion
-        void (*fn)(id, SEL, NSURL *, BOOL, void (^)(NSError *)) = (void *)objc_msgSend;
-        fn(lcUtils, matchedSel, targetURL, YES, completion);
-    } else if (matchedArgs == 4) {
-        // self, _cmd, NSURL *, completion
-        void (*fn)(id, SEL, NSURL *, void (^)(NSError *)) = (void *)objc_msgSend;
-        fn(lcUtils, matchedSel, targetURL, completion);
+    NSString *targetPath = targetURL.path;
+    if (matchedArgs == 7) {
+        // self, _cmd, appPath, prov, key, pass, completion
+        void (*fn)(id, SEL, NSString *, NSString *, NSString *, NSString *, void (^)(BOOL, NSError *)) = (void *)objc_msgSend;
+        fn(zsigner, matchedSel, targetPath, provPath, tmpP12, certPass, completionBoolErr);
+    } else if (matchedArgs == 8) {
+        // self, _cmd, appPath, prov, key, pass, entitlements, completion
+        void (*fn)(id, SEL, NSString *, NSString *, NSString *, NSString *, NSString *, void (^)(BOOL, NSError *)) = (void *)objc_msgSend;
+        fn(zsigner, matchedSel, targetPath, provPath, tmpP12, certPass, nil, completionBoolErr);
     } else {
+        [NSFileManager.defaultManager removeItemAtPath:tmpP12 error:nil];
         if (diagOut) *diagOut = [NSString stringWithFormat:@"Unexpected arg count (%u) for %@", matchedArgs, NSStringFromSelector(matchedSel)];
         return NO;
     }
 
-    dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC));
+    dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC));
     long waited = dispatch_semaphore_wait(sem, timeout);
+    [NSFileManager.defaultManager removeItemAtPath:tmpP12 error:nil];
+
     if (waited != 0) {
-        if (diagOut) *diagOut = @"Auto-sign timed out.";
+        if (diagOut) *diagOut = @"ZSign timed out.";
         return NO;
     }
-    if (!signedOK && diagOut) {
-        *diagOut = errText ?: @"Signer returned an error.";
+    if (!ok && diagOut) {
+        *diagOut = errText ?: @"ZSign returned failure.";
     }
-    return signedOK;
+    return ok;
+}
+
+static BOOL LCToolsTryAutoSignURL(NSURL *targetURL, NSString **diagOut) {
+    if (!targetURL) return NO;
+    // Fast path: try LCUtils if a fork exposes an @objc signTweaks selector
+    Class lcUtils = NSClassFromString(@"LCUtils");
+    if (lcUtils) {
+        Class meta = object_getClass(lcUtils);
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(meta, &count);
+        SEL matchedSel = NULL;
+        unsigned int matchedArgs = 0;
+        for (unsigned int i = 0; i < count; i++) {
+            SEL sel = method_getName(methods[i]);
+            NSString *selName = NSStringFromSelector(sel);
+            if (!matchedSel && ([selName isEqualToString:@"signTweaksWithTweakFolderUrl:forceSign:completionHandler:"] ||
+                                [selName isEqualToString:@"signTweaksAt:forceSign:completionHandler:"] ||
+                                [selName isEqualToString:@"signTweaksWithUrl:forceSign:completionHandler:"] ||
+                                [selName isEqualToString:@"signTweaks:forceSign:completionHandler:"] ||
+                                [selName isEqualToString:@"signTweaks:completionHandler:"])) {
+                matchedSel = sel;
+                matchedArgs = method_getNumberOfArguments(methods[i]);
+                break;
+            }
+        }
+        if (methods) free(methods);
+        if (matchedSel) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block BOOL signedOK = YES;
+            __block NSString *errText = nil;
+            void (^completion)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+                if (err) { signedOK = NO; errText = err.localizedDescription; }
+                dispatch_semaphore_signal(sem);
+            };
+            if (matchedArgs == 5) {
+                void (*fn)(id, SEL, NSURL *, BOOL, void (^)(NSError *)) = (void *)objc_msgSend;
+                fn(lcUtils, matchedSel, targetURL, YES, completion);
+            } else if (matchedArgs == 4) {
+                void (*fn)(id, SEL, NSURL *, void (^)(NSError *)) = (void *)objc_msgSend;
+                fn(lcUtils, matchedSel, targetURL, completion);
+            }
+            long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+            if (waited == 0 && signedOK) return YES;
+            if (errText && diagOut) *diagOut = errText;
+        }
+    }
+
+    // Primary path for upstream LiveContainer: dlopen Frameworks/ZSign.dylib and invoke ZSigner
+    return LCToolsInvokeZSign(targetURL, diagOut);
 }
 
 static NSString *LCToolsFindExistingSubdir(NSString *root, NSArray<NSString *> *candidates) {

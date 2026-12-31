@@ -26,7 +26,7 @@ $(OUT_DIR)/LCToolsAddOn.dylib: LCToolsAddOn.m
 	@mkdir -p $(OUT_DIR)
 	@echo "Using CC=$(CC) SDK_PATH=$(SDK_PATH)"
 	$(CC) $(CFLAGS) -dynamiclib -install_name @rpath/LCToolsAddOn.dylib \
-		-framework Foundation -framework UIKit -framework CoreFoundation -framework CoreGraphics -framework UniformTypeIdentifiers -lz -lcompression \
+		-framework Foundation -framework UIKit -framework CoreFoundation -framework CoreGraphics -framework UniformTypeIdentifiers -framework Security -lz -lcompression \
 		LCToolsAddOn.m -o $@
 	@if [ -n "$(STRIP)" ] && command -v $(firstword $(STRIP)) >/dev/null 2>&1; then $(STRIP) -x $@ || true; fi
 
